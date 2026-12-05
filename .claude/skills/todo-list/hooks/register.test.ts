@@ -880,6 +880,43 @@ test('gate: /todo off allows Edit and /todo on re-arms the gate', async ($, on) 
   expect(isDenied(await $.tool.call(EDIT))).toBe(true)
 })
 
+test('gate: emptying a plan that waits for approval does not let Edit through', async ($, on) => {
+  await gateSetup($, on)
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'T', nodes: [{ title: 'A' }] })
+  expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
+  const emptied = await $.tool.call({ tool: TOOL, op: 'remove', id: '1' })
+  // The empty draft names the ways out instead of asking for approval of nothing.
+  expect(String(emptied.result)).toContain('op "set"')
+  const out = await $.tool.call(EDIT)
+  expect(out.result).toBeUndefined()
+  expect(String(out.deny)).toContain('plan is empty')
+  expect(String(out.deny)).toContain('/todo clear')
+})
+
+test('gate: Edit on a symlink that resolves into the builder folder is denied', { options: { approval: false } }, async ($, on) => {
+  // Every hook is registered before the first call through `$`.
+  on('fs.stat', async (_$, e) => {
+    if (e.path === '/work/link.json') return { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/cfg/todo-list/viewer.json' } }
+    throw new Error('ENOENT')
+  })
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async () => ({ value: { isPlaced: true as const } }))
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call(SET)
+  expect((await $.tool.call(EDIT)).result).toBe('edited')
+  const out = await $.tool.call({ ...EDIT, file_path: '/work/link.json' })
+  expect(String(out.deny)).toContain("workflow builder's files")
+  // A file that does not exist yet resolves through its nearest existing parent.
+  const viaDir = await $.tool.call({ ...EDIT, file_path: '/work/link.json/sub.json' })
+  expect(String(viaDir.deny)).toContain("workflow builder's files")
+})
+
 test('gate: a throw in the gate path allows the call', async ($, on) => {
   const corrupt = { task: false, toast: false }
   await gateSetup($, on, corrupt)

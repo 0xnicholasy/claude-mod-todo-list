@@ -134,3 +134,30 @@ test('H11: a plan read from an older atom without approval counts as not awaitin
   expect(awaitingApproval(old as Plan, true)).toBe(false)
   expect(commit(old as Plan, { ...(old as Plan), title: 'Renamed' }, 'claude', 3).approval.state).toBe('draft')
 })
+
+const emptyBy = (plan: Plan, actor: 'claude' | 'user', now: number): Plan =>
+  plan.nodes.reduce((p, n) => (p.nodes.some(x => x.id === n.id) ? commit(p, ok(removeNode(p, n.id, now, actor)), actor, now) : p), plan)
+
+test('Claude emptying a draft keeps it a draft that still needs approval; only the user can reset it', () => {
+  const draft = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One' }], 1)), 'claude', 1)
+  expect(draft.approval.state).toBe('draft')
+  const emptied = emptyBy(draft, 'claude', 2)
+  expect(emptied.nodes).toHaveLength(0)
+  expect(emptied.approval.state).toBe('draft')
+  expect(awaitingApproval(emptied, true)).toBe(true)
+  // The next plan Claude writes is still a draft.
+  const again = commit(emptied, ok(setPlan(emptied, 'Q', [{ title: 'Two' }], 3)), 'claude', 3)
+  expect(again.approval.state).toBe('draft')
+  // The user emptying the plan in the builder clears the need for approval.
+  const cleared = emptyBy(draft, 'user', 4)
+  expect(cleared.approval.state).toBe('none')
+  expect(awaitingApproval(cleared, true)).toBe(false)
+})
+
+test('Claude emptying an approved plan and writing a new one lands in draft', () => {
+  const emptied = emptyBy(approved(), 'claude', 6)
+  expect(emptied.nodes).toHaveLength(0)
+  const next = commit(emptied, ok(setPlan(emptied, 'N', [{ title: 'Other' }], 7)), 'claude', 7)
+  expect(next.approval.state).toBe('draft')
+  expect(awaitingApproval(next, true)).toBe(true)
+})

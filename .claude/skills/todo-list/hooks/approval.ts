@@ -93,6 +93,10 @@ const markAdded = (prev: Plan, next: Plan): PlanNode[] => {
 //   keeps the approval; the new steps carry `addedAfterApproval` until the user approves again.
 // - The user never changes an approval state, except that a first plan the user writes is theirs and
 //   counts as approved, and an emptied plan goes back to 'none'.
+// - An emptied plan goes back to 'none' only when the USER emptied it. Claude emptying a draft keeps
+//   it a draft (an empty draft still waits for approval and keeps the gate shut), so Claude cannot
+//   clear the wait by itself; Claude emptying an approved plan resets it, and the next plan Claude
+//   writes is a draft again.
 // - `lastClaudeRev` is the revision of Claude's latest change; the user may approve any revision from
 //   there on. `userEdited` stays set once the user changed the plan.
 // Returns `prev` itself when nothing changed.
@@ -102,7 +106,7 @@ export const commit = (prev: Plan, next: Plan, actor: PlanActor, now: number): P
   const was = approvalOf(prev)
   let approval: PlanApproval = was
   let nodes = next.nodes
-  if (next.nodes.length === 0) approval = NO_APPROVAL
+  if (next.nodes.length === 0) approval = actor === 'claude' && was.state === 'draft' ? was : NO_APPROVAL
   else if (actor === 'claude' && (contentChanged(prev, next) || was.state === 'none')) {
     if (was.state === 'approved' && pureAdd(prev, next)) nodes = markAdded(prev, next)
     else approval = { ...was, state: 'draft' }
@@ -142,8 +146,11 @@ const HOW_TO_APPROVE = 'Approve it in the workflow builder (/todo web) or the us
 const HOW_TO_APPROVE_NO_VIEWER = 'The user can approve it by typing /todo approve.'
 
 // What Claude is told while the plan waits. The builder is named only when the web viewer is on.
-export const approvalWaitText = (webViewer: boolean): string =>
-  `The plan is waiting for the user's approval. Do not start the work. End your turn now: summarize the plan in one or two lines and ask the user to review and approve it. ${webViewer ? HOW_TO_APPROVE : HOW_TO_APPROVE_NO_VIEWER}`
+// An empty draft (Claude emptied a plan that was waiting) has nothing to approve: it names the ways out.
+export const approvalWaitText = (webViewer: boolean, empty = false): string =>
+  empty
+    ? 'The plan is empty and still waits for the user, so the work stays blocked. Write a new plan with op "set", then end your turn and ask the user to approve it. The user can also type /todo clear to drop the empty plan.'
+    : `The plan is waiting for the user's approval. Do not start the work. End your turn now: summarize the plan in one or two lines and ask the user to review and approve it. ${webViewer ? HOW_TO_APPROVE : HOW_TO_APPROVE_NO_VIEWER}`
 
 export const DRAFT_TOOL_NOTE = approvalWaitText(true)
 
