@@ -1573,3 +1573,174 @@ select {
   font-weight: 400;
   fill-opacity: 0.75;
 }
+
+/* ---- chain view */
+
+.mode-toggle {
+  flex: none;
+  width: 132px;
+}
+
+.chain-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.chain-top,
+.chain-meta,
+.chain-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.chain-title {
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chain-chip {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.chain-chip.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.chain-select {
+  flex: none;
+  max-width: 220px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--field);
+}
+
+.chain-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chain-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chain-slug {
+  font-family: var(--mono);
+}
+
+.chain-progress {
+  font-size: 12px;
+}
+
+.chain-next {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edge.back {
+  stroke-dasharray: 4 4;
+  stroke: var(--blocked);
+}
+
+.step.ready .body {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+.step .chain-id {
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--muted);
+}
+
+.chain-mine {
+  fill: var(--accent);
+  pointer-events: none;
+}
+
+.chain-mine-text {
+  font-weight: 600;
+  fill: var(--ink-on-accent);
+  pointer-events: none;
+}
+
+.chain-dot {
+  pointer-events: none;
+}
+
+.chain-dot-text {
+  font-size: 10px;
+  font-weight: 600;
+  fill: #ffffff;
+  pointer-events: none;
+}
+
+.chain-insp-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.chain-value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chain-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chain-muted {
+  color: var(--muted);
+}
+
+.chain-link {
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  font-size: 12px;
+}
+
+.chain-link:hover {
+  background: var(--hover);
+}
+
+.chain-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chain-list {
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.chain-list li + li {
+  margin-top: 4px;
+}

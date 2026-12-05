@@ -1,6 +1,7 @@
 // The viewer page and workflow builder. Every node is built with createElement(NS) and textContent:
 // plan text is written by a model or typed by the person and is never put into the page as markup.
-import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y } from '/layout.mjs'
+import { CHAIN_PAD, layoutChain } from '/chain-layout.mjs'
+import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate } from '/layout.mjs'
 import {
   addAfterOp,
   addChildOp,
@@ -1262,6 +1263,8 @@ const buildHead = view => {
   refs.activity = el('span', 'activity-text')
   activity.append(refs.pulse, refs.activity)
   barRow.append(refs.project, refs.sid, refs.link, state, refs.cwd, activity)
+  buildModeControl(refs)
+  barRow.append(refs.mode)
   if (view.state === 'ended') {
     const remove = button('', 'ghost-danger remove-session', () => removeSession(view.sessionId))
     remove.append(iconSvg(ICONS.trash), el('span', '', 'Remove'))
@@ -1310,7 +1313,8 @@ const buildHead = view => {
   main.append(left, right)
   refs.notice = el('div', 'notice')
   refs.notice.setAttribute('role', 'status')
-  headEl.append(barRow, main, refs.notice)
+  refs.main = main
+  headEl.append(barRow, main, refs.chainHead, refs.notice)
   if (editable(view)) {
     refs.message = el('input')
     refs.message.type = 'text'
@@ -1649,6 +1653,552 @@ document.addEventListener('keydown', event => {
   }
 })
 
+// ---- chain view
+// The read-only todo chain of an ultraplan feature in the session's repo. It keeps its own canvas, view and
+// state; chart, svgEl and the other plan globals stay null while it is shown, so no plan handler acts.
+
+const CHAIN_POLL_MS = 4000
+const CHAIN_TAG_H = 16
+const CHAIN_PLAN_STATUS = { todo: 'pending', in_progress: 'in_progress', done: 'completed', blocked: 'blocked', skipped: 'skipped', unknown: 'pending' }
+const CHAIN_STATUS_LABELS = { active: 'Active', complete: 'Complete', unknown: 'Unknown' }
+const CHAIN_MODES = [
+  ['plan', 'Plan'],
+  ['chain', 'Chain'],
+]
+
+// Per session: the last answer of /api/chains, and what the person chose to look at.
+const chainData = new Map()
+const chainUi = new Map()
+// Pan and zoom per session and chain.
+const chainViews = new Map()
+const chainTouched = new Set()
+let chainShown = false
+let chainNow = null
+let chainDrawnKey = null
+let chainLayoutNow = null
+// The box of the todo in play (this session's, else running, else next ready): the first view centres it.
+let chainFocusBox = null
+let chainViewKey = ''
+let chainViewportEl = null
+let chainPatternEl = null
+let chainZoom = null
+let chainHeadKey = ''
+let chainInspectorKey = ''
+let chainFetchedFor = null
+
+const chainUiOf = id => {
+  if (!chainUi.has(id)) chainUi.set(id, { mode: 'plan', slug: null, selected: null })
+
+  return chainUi.get(id)
+}
+
+const chainActive = id => (chainData.get(id)?.chains.length ?? 0) > 0 && chainUiOf(id).mode === 'chain'
+
+const listOf = value => (Array.isArray(value) ? value : [])
+
+// Null unless the answer has the shape the page draws.
+const parseChains = text => {
+  try {
+    const json = JSON.parse(text)
+    if (json === null || typeof json !== 'object' || !Array.isArray(json.chains)) return null
+    const chains = json.chains.filter(chain => chain !== null && typeof chain === 'object' && typeof chain.slug === 'string' && Array.isArray(chain.todos))
+
+    return { text, branch: typeof json.branch === 'string' ? json.branch : null, chains }
+  } catch {
+    return null
+  }
+}
+
+// Non-200 or bad JSON means no chains; a network error keeps what the page has.
+const fetchChains = async id => {
+  let next = null
+  try {
+    const response = await fetch(`/api/chains/${encodeURIComponent(id)}`)
+    if (response.ok) next = parseChains(await response.text())
+  } catch {
+    return
+  }
+  if ((chainData.get(id)?.text ?? null) === (next?.text ?? null)) return
+  if (next === null) chainData.delete(id)
+  else chainData.set(id, next)
+  render()
+}
+
+// The person's choice, else the chain of the session's branch, else the first active one, else the first.
+const pickChain = (id, data) => {
+  const chosen = data.chains.find(chain => chain.slug === chainUiOf(id).slug)
+  if (chosen) return chosen
+  const branch = data.branch ?? ''
+  const byBranch = data.chains
+    .filter(chain => branch === `feat/${chain.slug}` || branch.startsWith(`feat/${chain.slug}-`))
+    .sort((a, b) => b.slug.length - a.slug.length)[0]
+
+  return byBranch ?? data.chains.find(chain => chain.status === 'active') ?? data.chains[0]
+}
+
+const sessionsOnTodo = (chain, todoId) => {
+  const map = chain.todoSessions
+  if (map === null || typeof map !== 'object' || !Object.hasOwn(map, todoId)) return []
+
+  return listOf(map[todoId]).filter(id => typeof id === 'string')
+}
+
+const setChainMode = (id, mode) => {
+  if (editing !== null) closeEditor(true)
+  chainUiOf(id).mode = mode
+  if (mode === 'chain') void fetchChains(id)
+  render()
+}
+
+// The Plan/Chain control and the chain header replace the plan title row while the chain is shown.
+const buildModeControl = refs => {
+  refs.mode = el('div', 'segmented mode-toggle')
+  refs.mode.setAttribute('role', 'radiogroup')
+  refs.mode.setAttribute('aria-label', 'View')
+  refs.mode.hidden = true
+  for (const [value, text] of CHAIN_MODES) {
+    const choice = button(text, 'segment', () => setChainMode(headKeySession(), value))
+    choice.dataset.mode = value
+    choice.setAttribute('role', 'radio')
+    refs.mode.append(choice)
+  }
+  refs.chainHead = el('div', 'chain-head')
+  refs.chainHead.hidden = true
+}
+
+const syncHeadMode = view => {
+  const refs = headRefs
+  if (refs === null || refs.mode === undefined) return
+  const has = (chainData.get(view.sessionId)?.chains.length ?? 0) > 0
+  const on = chainActive(view.sessionId)
+  refs.mode.hidden = !has
+  for (const choice of refs.mode.children) choice.setAttribute('aria-checked', String(choice.dataset.mode === (on ? 'chain' : 'plan')))
+  refs.main.hidden = on
+  refs.chainHead.hidden = !on
+}
+
+const chainTodoLabel = (chain, id) => {
+  const todo = chain.todos.find(item => item.id === id)
+
+  return todo ? `${todo.id} ${todo.title}` : id
+}
+
+const updateChainHead = (view, data, chain, chainJson) => {
+  const refs = headRefs
+  const key = `${view.sessionId}|${data.chains.map(item => item.slug).join(',')}|${chainJson}`
+  if (key === chainHeadKey) return
+  chainHeadKey = key
+  const top = el('div', 'chain-top')
+  top.append(el('span', 'chain-title', chain.title || chain.slug))
+  top.append(el('span', `chain-chip ${chain.status}`, CHAIN_STATUS_LABELS[chain.status] ?? 'Unknown'))
+  if (data.chains.length > 1) {
+    const select = el('select', 'chain-select')
+    select.setAttribute('aria-label', 'Chain')
+    for (const item of data.chains) {
+      const option = el('option', '', item.slug)
+      option.value = item.slug
+      select.append(option)
+    }
+    select.value = chain.slug
+    select.addEventListener('change', () => {
+      const ui = chainUiOf(view.sessionId)
+      ui.slug = select.value
+      ui.selected = null
+      render()
+      headEl.querySelector('.chain-select')?.focus()
+    })
+    top.append(select)
+  }
+  const meta = el('div', 'chain-meta')
+  meta.append(el('span', 'chain-slug', chain.slug))
+  if (chain.branch || chain.base) meta.append(el('span', '', `${chain.branch || '?'} -> ${chain.base || '?'}`))
+  if (chain.source?.label) meta.append(el('span', '', chain.source.label))
+  const progress = chain.progress ?? { done: 0, skipped: 0, total: 0 }
+  const total = Math.max(0, progress.total - progress.skipped)
+  const line = el('div', 'chain-progress')
+  const count = el('span', 'count', `${progress.done}/${total}`)
+  const bars = el('div', 'progress')
+  bars.append(bar(progress.done, total, view.accent), count)
+  line.append(bars)
+  const running = listOf(chain.current)[0]
+  const next = listOf(chain.ready)[0]
+  if (running !== undefined) line.append(el('span', 'chain-next', `Running: ${chainTodoLabel(chain, running)}`))
+  else if (next !== undefined) line.append(el('span', 'chain-next', `Next: ${chainTodoLabel(chain, next)}`))
+  refs.chainHead.replaceChildren(top, meta, line)
+}
+
+const chainStatusLine = (todo, chain, done) => {
+  const unmet = listOf(todo.needs).filter(id => !done.has(id))
+  const ready = listOf(chain.ready).includes(todo.id)
+  if (todo.status === 'done') return ['Done', todo.pr === null || todo.pr === undefined ? '' : `#${todo.pr}`, todo.date ?? ''].filter(Boolean).join(' ')
+  if (todo.status === 'in_progress') return todo.pr ? `In progress #${todo.pr}` : 'In progress'
+  if (todo.status === 'blocked') return todo.reason ? `Blocked: ${todo.reason}` : 'Blocked'
+  if (todo.status === 'skipped') return todo.reason ? `Skipped: ${todo.reason}` : 'Skipped'
+  if (todo.status === 'todo') return ready ? 'Ready' : unmet.length > 0 ? `Waiting on ${unmet.join(', ')}` : 'Waiting'
+
+  return todo.statusText || 'Unknown'
+}
+
+const drawTodo = (box, todo, chain, done) => {
+  const planStatus = CHAIN_PLAN_STATUS[todo.status] ?? 'pending'
+  const ready = todo.status === 'todo' && listOf(chain.ready).includes(todo.id)
+  const ui = chainUiOf(chainNow.view.sessionId)
+  const group = svg('g', { class: `step ${planStatus}${ready ? ' ready' : ''}${ui.selected === todo.id ? ' selected' : ''}`, 'data-todo': todo.id })
+  group.append(svg('rect', { class: 'ring', x: box.x - 3, y: box.y - 3, width: box.w + 6, height: box.h + 6, rx: 11 }))
+  group.append(svg('rect', { class: 'body', x: box.x, y: box.y, width: box.w, height: box.h, rx: 8 }))
+  if (todo.status === 'in_progress') group.append(svg('rect', { class: 'tint', x: box.x, y: box.y, width: box.w, height: box.h, rx: 8 }))
+  const left = box.x + CHAIN_PAD + 4
+  group.append(drawGlyph(planStatus, left + 6, box.y + CHAIN_PAD + 9))
+  const sizeText = typeof todo.size === 'string' ? todo.size : ''
+  group.append(svg('text', { class: 'chain-id', x: left + 20, y: box.y + CHAIN_PAD + LINE_HEIGHT * 0.8 }, todo.id))
+  if (sizeText !== '') {
+    const w = Math.ceil(measureTag(sizeText)) + 12
+    const tagX = box.x + box.w - CHAIN_PAD - 4 - w
+    group.append(svg('rect', { class: 'tag', x: tagX, y: box.y + CHAIN_PAD, width: w, height: 18, rx: 4 }))
+    group.append(svg('text', { class: 'owner-label', x: tagX + 6, y: box.y + CHAIN_PAD + 12.5, 'font-size': OWNER_LABEL_FONT }, sizeText))
+  }
+  box.lines.forEach((text, index) => {
+    group.append(svg('text', { class: 'title', x: left, y: box.y + CHAIN_PAD + LINE_HEIGHT * (index + 1.8) }, text))
+  })
+  const dotted = sessionsOnTodo(chain, todo.id).length > 0
+  const inner = box.w - (left - box.x) - CHAIN_PAD - (dotted ? 18 : 0)
+  group.append(svg('text', { class: 'sub', x: left, y: box.y + CHAIN_PAD + LINE_HEIGHT * (box.lines.length + 1.8) }, truncate(chainStatusLine(todo, chain, done), inner, measure)))
+  if (chain.sessionTodo === todo.id) {
+    const w = Math.ceil(measureTag('This session')) + 12
+    group.append(svg('rect', { class: 'chain-mine', x: box.x + 10, y: box.y - CHAIN_TAG_H / 2 - 1, width: w, height: CHAIN_TAG_H, rx: 4 }))
+    group.append(svg('text', { class: 'chain-mine-text', x: box.x + 16, y: box.y + 3.5, 'font-size': OWNER_LABEL_FONT }, 'This session'))
+  }
+  if (dotted) {
+    // Coloured like the first session's stripe in the list, so the dot names who is on it.
+    group.append(svg('circle', { class: 'chain-dot', cx: box.x + box.w - 12, cy: box.y + box.h - 12, r: 8, fill: sessionColor(sessionsOnTodo(chain, todo.id)[0]) }))
+    group.append(svg('text', { class: 'chain-dot-text', x: box.x + box.w - 12, y: box.y + box.h - 8.5, 'text-anchor': 'middle' }, String(sessionsOnTodo(chain, todo.id).length)))
+  }
+
+  return group
+}
+
+const applyChainView = view => {
+  chainViewportEl?.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`)
+  chainPatternEl?.setAttribute('patternTransform', `translate(${view.x} ${view.y}) scale(${view.k})`)
+}
+
+const fitChain = (layout, key, floor = FIT_MIN, focus = null) => {
+  const { width, height } = chartEl.getBoundingClientRect()
+  const usable = height - FIT_PADDING * 2 - (composerEl.hidden ? 0 : COMPOSER_RESERVE)
+  const fill = Math.min((width - FIT_PADDING * 2) / layout.width, usable / layout.height)
+  const k = Math.min(FIT_MAX, Math.max(floor, fill))
+  let x = (width - layout.width * k) / 2
+  let y = layout.height * k <= usable ? FIT_PADDING + (usable - layout.height * k) / 2 : FIT_PADDING
+  // A long chain does not fit at a readable size: centre the todo in play, not the middle of the chain,
+  // and keep the chain's edges from leaving a gap at the canvas edge.
+  if (focus !== null && layout.width * k > width - FIT_PADDING * 2) {
+    x = Math.min(FIT_PADDING, Math.max(width - FIT_PADDING - layout.width * k, width / 2 - (focus.x + focus.w / 2) * k))
+  }
+  if (focus !== null && layout.height * k > usable) {
+    y = Math.min(FIT_PADDING, Math.max(FIT_PADDING + usable - layout.height * k, FIT_PADDING + usable / 2 - (focus.y + focus.h / 2) * k))
+  }
+  const next = { k, x, y }
+  chainViews.set(key, next)
+  chainTouched.delete(key)
+  applyChainView(next)
+}
+
+// Pan by drag, zoom by wheel or pinch, click selects a todo.
+const attachChainInteraction = (node, key) => {
+  const pointers = new Map()
+  let pinchStart = null
+  let gesture = null
+  const zoomAt = (clientX, clientY, factor) => {
+    const v = chainViews.get(key)
+    const rect = node.getBoundingClientRect()
+    const px = clientX - rect.left
+    const py = clientY - rect.top
+    const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, v.k * factor))
+    const ratio = k / v.k
+    chainViews.set(key, { k, x: px - (px - v.x) * ratio, y: py - (py - v.y) * ratio })
+    chainTouched.add(key)
+    applyChainView(chainViews.get(key))
+  }
+  chainZoom = factor => {
+    const rect = node.getBoundingClientRect()
+    zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor)
+  }
+  node.addEventListener('wheel', event => {
+    event.preventDefault()
+    zoomAt(event.clientX, event.clientY, Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)))
+  }, { passive: false })
+  node.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return
+    node.setPointerCapture(event.pointerId)
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    node.classList.add('dragging')
+    if (pointers.size === 1) {
+      const hit = event.target.closest('[data-todo]')
+      gesture = { todoId: hit ? hit.dataset.todo : null, startX: event.clientX, startY: event.clientY, moved: false }
+    } else {
+      gesture = { todoId: null, startX: 0, startY: 0, moved: true }
+      const [a, b] = [...pointers.values()]
+      pinchStart = Math.hypot(a.x - b.x, a.y - b.y)
+    }
+  })
+  node.addEventListener('pointermove', event => {
+    const last = pointers.get(event.pointerId)
+    if (!last || gesture === null) return
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    if (pointers.size === 2 && pinchStart) {
+      const [a, b] = [...pointers.values()]
+      const distance = Math.hypot(a.x - b.x, a.y - b.y)
+      zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, distance / pinchStart)
+      pinchStart = distance
+
+      return
+    }
+    if (!gesture.moved && Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > DRAG_START_PX) gesture.moved = true
+    if (!gesture.moved) return
+    const v = chainViews.get(key)
+    chainViews.set(key, { ...v, x: v.x + event.clientX - last.x, y: v.y + event.clientY - last.y })
+    chainTouched.add(key)
+    applyChainView(chainViews.get(key))
+  })
+  const finish = (event, cancelled) => {
+    pointers.delete(event.pointerId)
+    pinchStart = null
+    if (pointers.size > 0) return
+    const done = gesture
+    gesture = null
+    node.classList.remove('dragging')
+    if (!cancelled && done !== null && !done.moved) selectTodo(done.todoId)
+  }
+  node.addEventListener('pointerup', event => finish(event, false))
+  node.addEventListener('pointercancel', event => finish(event, true))
+}
+
+const drawChain = (view, chain, key) => {
+  chainDrawnKey = key
+  chartEl.replaceChildren()
+  chainViewportEl = null
+  chainPatternEl = null
+  chainZoom = null
+  chainLayoutNow = null
+  chainViewKey = `${view.sessionId}|${chain.slug}`
+  if (chain.todos.length === 0) {
+    chartEl.append(el('div', 'empty', 'This chain has no todos.'))
+
+    return
+  }
+  const layout = layoutChain(chain.todos, measure)
+  chainLayoutNow = layout
+  const focusId = chain.sessionTodo ?? listOf(chain.current)[0] ?? listOf(chain.ready)[0] ?? null
+  chainFocusBox = layout.boxes.find(box => box.id === focusId) ?? null
+  const doneIds = new Set(chain.todos.filter(todo => todo.status === 'done' || todo.status === 'skipped').map(todo => todo.id))
+  const byId = new Map(chain.todos.map(todo => [todo.id, todo]))
+  const node = svg('svg', { role: 'img', 'aria-label': chain.title || chain.slug, tabindex: 0 })
+  const defs = svg('defs')
+  const marker = svg('marker', { id: 'chain-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto' })
+  marker.append(svg('path', { class: 'arrow', d: 'M0 0 L10 5 L0 10 z' }))
+  chainPatternEl = svg('pattern', { id: 'chain-dots', width: 16, height: 16, patternUnits: 'userSpaceOnUse' })
+  chainPatternEl.append(svg('circle', { class: 'dot', cx: 1, cy: 1, r: 1 }))
+  defs.append(marker, chainPatternEl)
+  chainViewportEl = svg('g')
+  const frame = svg('g', { class: 'frame' })
+  const label = svg('text', { class: 'frame-label', x: FRAME_INSET + 4, y: FRAME_INSET - 6 }, chain.slug)
+  frame.append(svg('rect', { class: 'frame-box', x: FRAME_INSET, y: FRAME_INSET, width: layout.width - FRAME_INSET * 2, height: layout.height - FRAME_INSET * 2, rx: 14 }), label)
+  chainViewportEl.append(frame)
+  for (const edge of layout.edges) {
+    const d = edge.points.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x} ${y}`).join(' ')
+    chainViewportEl.append(svg('path', { class: edge.back ? 'edge back' : 'edge', d, 'marker-end': 'url(#chain-arrow)' }))
+  }
+  for (const box of layout.boxes) {
+    const todo = byId.get(box.id)
+    if (todo) chainViewportEl.append(drawTodo(box, todo, chain, doneIds))
+  }
+  node.append(svg('rect', { class: 'grid', width: '100%', height: '100%', fill: 'url(#chain-dots)' }), defs, chainViewportEl)
+  chartEl.append(node)
+  if (!chainViews.has(chainViewKey)) fitChain(layout, chainViewKey, FIT_MIN, chainFocusBox)
+  else applyChainView(chainViews.get(chainViewKey))
+  attachChainInteraction(node, chainViewKey)
+  const tools = el('div', 'canvas-tools')
+  const tool = (d, text, run) =>
+    iconButton(d, text, 'tool', () => {
+      run()
+      node.focus()
+    })
+  tools.append(
+    tool(ICONS.zoomIn, 'Zoom in', () => chainZoom?.(1.2)),
+    tool(ICONS.zoomOut, 'Zoom out', () => chainZoom?.(1 / 1.2)),
+    tool(ICONS.fit, 'Fit to view', () => fitChain(layout, chainViewKey, FIT_BUTTON_MIN)),
+  )
+  chartEl.append(tools)
+}
+
+const selectTodo = todoId => {
+  if (chainNow === null) return
+  chainUiOf(chainNow.view.sessionId).selected = todoId
+  for (const node of chartEl.querySelectorAll('[data-todo]')) node.classList.toggle('selected', node.dataset.todo === todoId)
+  renderChainInspector()
+}
+
+const chainValue = (labelText, text) => {
+  const wrap = el('div', 'field')
+  wrap.append(el('span', 'label', labelText), el('div', 'chain-value', text))
+
+  return wrap
+}
+
+const chainLinks = (labelText, items) => {
+  const wrap = el('div', 'field')
+  const row = el('div', 'chain-links')
+  for (const [text, run] of items) row.append(run === null ? el('span', 'chain-muted', text) : button(text, 'chain-link', run))
+  wrap.append(el('span', 'label', labelText), row)
+
+  return wrap
+}
+
+const chainLines = (labelText, lines) => {
+  const wrap = el('div', 'field')
+  const list = el('ul', 'chain-list')
+  for (const line of lines) list.append(el('li', '', String(line)))
+  wrap.append(el('span', 'label', labelText), list)
+
+  return wrap
+}
+
+const sessionChoice = id => {
+  const found = sessions.find(session => session.sessionId === id)
+
+  return found ? `${sessionLabel(found)} ${shortId(id)}` : shortId(id)
+}
+
+const renderChainInspector = () => {
+  const { view, chain } = chainNow
+  const ui = chainUiOf(view.sessionId)
+  if (ui.selected !== null && !chain.todos.some(todo => todo.id === ui.selected)) ui.selected = null
+  const todo = chain.todos.find(item => item.id === ui.selected)
+  inspectorEl.hidden = false
+  appEl.classList.add('with-inspector')
+  const onTodo = todo ? sessionsOnTodo(chain, todo.id) : []
+  const key = `${view.sessionId}|${chain.slug}|${ui.selected}|${JSON.stringify(chain)}|${onTodo.map(sessionChoice).join(',')}`
+  if (key === chainInspectorKey) return
+  chainInspectorKey = key
+  const topBar = el('div', 'insp-bar')
+  topBar.append(el('div', 'save-line', todo ? todo.id : 'Chain'))
+  if (todo) topBar.append(iconButton(ICONS.remove, 'Close', 'icon-btn', () => selectTodo(null)))
+  const body = el('div', 'insp-body')
+  if (todo === undefined) {
+    body.append(el('div', 'chain-insp-title', chain.title || chain.slug))
+    if (chain.goal) body.append(chainValue('Goal', chain.goal))
+    const decisions = listOf(chain.decisions)
+    if (decisions.length > 0) body.append(chainLines('Decisions', decisions))
+    const log = listOf(chain.log)
+    if (log.length > 0) body.append(chainLines('Log', log))
+    const backlog = listOf(chain.backlog)
+    if (backlog.length > 0) body.append(chainLines('Backlog', backlog))
+  } else {
+    body.append(el('div', 'chain-insp-title', todo.title))
+    body.append(chainValue('Status', todo.statusText || todo.status))
+    const needs = listOf(todo.needs)
+    if (todo.needsAll === true) body.append(chainValue('Needs', 'Every other todo'))
+    else {
+      const items = needs.map(id => [id, () => selectTodo(id)])
+      for (const id of listOf(todo.needsUnknown)) items.push([`${id} (unknown)`, null])
+      body.append(chainLinks('Needs', items.length > 0 ? items : [['None', null]]))
+    }
+    for (const [labelText, value] of [['Size', todo.size], ['Scope', todo.scope], ['Files', todo.files], ['Done when', todo.doneWhen], ['Verify', todo.verify]]) {
+      if (typeof value === 'string' && value !== '') body.append(chainValue(labelText, value))
+    }
+    if (onTodo.length > 0) {
+      body.append(chainLinks('Sessions', onTodo.map(id => [sessionChoice(id), () => {
+        // The other session opens on the same chain, with this todo selected.
+        Object.assign(chainUiOf(id), { mode: 'chain', slug: chain.slug, selected: todo.id })
+        location.hash = encodeURIComponent(id)
+      }])))
+    }
+  }
+  inspectorEl.replaceChildren(topBar, body)
+}
+
+const enterChain = () => {
+  chainShown = true
+  editing = null
+  pendingEdit = null
+  chart = null
+  svgEl = null
+  viewportEl = null
+  patternEl = null
+  zoomByCurrent = null
+  currentFit = null
+  selBarEl = null
+  actionsEl = null
+  selectedId = null
+  selectedIds = new Set()
+  confirmMany = false
+  inspectorKey = ''
+  saveLineEl = null
+  inspectorSync = null
+  chainDrawnKey = null
+  chainInspectorKey = ''
+  chainHeadKey = ''
+}
+
+const leaveChain = () => {
+  chainShown = false
+  chainNow = null
+  chainDrawnKey = null
+  chainLayoutNow = null
+  chainViewportEl = null
+  chainPatternEl = null
+  chainZoom = null
+  chainInspectorKey = ''
+  // Plan mode redraws its chart and inspector from scratch.
+  drawnJson = null
+  inspectorKey = ''
+}
+
+// Called by render() when the chain is the mode of the selected session.
+const renderChain = view => {
+  const id = view.sessionId
+  const data = chainData.get(id)
+  const chain = pickChain(id, data)
+  if (!chainShown) enterChain()
+  drawnJson = null
+  const wantedKey = `${id}|${editable(view)}|${view.state}`
+  if (headKey !== wantedKey || headRefs === null) {
+    headKey = wantedKey
+    buildHead(view)
+    chainHeadKey = ''
+  }
+  updateHead(view)
+  syncHeadMode(view)
+  const chainJson = JSON.stringify(chain)
+  chainNow = { view, chain }
+  updateChainHead(view, data, chain, chainJson)
+  const key = `${id}|${chain.slug}|${chainJson}`
+  // The inspector first: it narrows the canvas, and the first fit must measure the final width.
+  renderChainInspector()
+  if (key !== chainDrawnKey) drawChain(view, chain, key)
+}
+
+document.addEventListener('keydown', event => {
+  if (!chainShown || event.key !== 'Escape') return
+  if (event.target instanceof Element && event.target.closest('input, textarea, select')) return
+  selectTodo(null)
+})
+
+const pollChains = () => {
+  if (document.visibilityState !== 'visible') return
+  const id = selectedSession()?.sessionId
+  if (id !== undefined) void fetchChains(id)
+}
+setInterval(() => {
+  if (chainShown) pollChains()
+}, CHAIN_POLL_MS)
+// Off the chain view the chains are looked for now and then, so a new feature shows its control.
+setInterval(() => {
+  if (!chainShown) pollChains()
+}, TICK_MS)
+document.addEventListener('visibilitychange', () => {
+  if (chainShown) pollChains()
+})
 // ---- list, render, connect
 
 // Clearing every ended session asks first, in the list itself.
@@ -1830,12 +2380,20 @@ const render = () => {
   renderList()
   const raw = selectedSession()
   const view = raw ? displayOf(raw) : null
+  if (view && view.sessionId !== chainFetchedFor) {
+    chainFetchedFor = view.sessionId
+    void fetchChains(view.sessionId)
+  }
+  // The chain view keeps its own canvas: the plan chart is left alone while it is shown.
+  if (view && chainActive(view.sessionId)) return renderChain(view)
+  if (chainShown) leaveChain()
   const json = view ? JSON.stringify(view) : null
   const id = view ? view.sessionId : null
   if (id === drawnId && json === drawnJson) {
     if (view) {
       updateHead(view)
       updateSaveLine(view)
+      syncHeadMode(view)
     }
 
     return
@@ -1873,6 +2431,7 @@ const render = () => {
     buildHead(view)
   }
   updateHead(view)
+  syncHeadMode(view)
   drawChart(view)
   renderInspector()
 }
@@ -1946,6 +2505,11 @@ new ResizeObserver(() => {
   const inspectorToggled = inspectorOpen !== lastInspectorOpen
   lastInspectorOpen = inspectorOpen
   if (inspectorToggled) return
+  if (chainShown) {
+    if (chainLayoutNow !== null && !chainTouched.has(chainViewKey)) fitChain(chainLayoutNow, chainViewKey, FIT_MIN, chainFocusBox)
+
+    return
+  }
   if (chart === null || dragging || touched.has(chart.view.sessionId)) return
   fitView(chart.layout, chart.view.sessionId)
 }).observe(chartEl)
