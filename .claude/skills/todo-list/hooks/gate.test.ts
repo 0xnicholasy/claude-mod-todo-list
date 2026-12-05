@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
-import { BLOCKED_TOOLS, MAX_DENIES, decideGate, denyText, INSTRUCTION_TEXT, onNewPrompt, onPlanTouched, planContext, transition } from './gate'
+import { BLOCKED_TOOLS, MAX_DENIES, decideGate, denyText, INSTRUCTION_TEXT, normalizePath, onNewPrompt, onPlanTouched, planContext, touchesBuilderFiles, transition } from './gate'
 import type { GateInput } from './gate'
+import { approvalWaitText } from './approval'
 import { emptyPlan, setPlan } from './plan'
 import type { Plan } from './plan'
 
@@ -156,4 +157,94 @@ test('planContext is undefined for an empty plan and lists the plan otherwise', 
   expect(planContext(emptyPlan(), TOOL)).toBeUndefined()
   expect(planContext(planOf(['pending', 'completed']), TOOL)).toContain('1 pending, 2 completed')
   expect(planContext(planOf(['pending']), TOOL, () => 'TREE')).toContain('TREE')
+})
+
+test('while the plan waits for approval, blocked tools and subagent spawns are denied and the plan tool and reads are not', () => {
+  const waiting = { ...base, approvalPending: true, planned: true }
+  for (const tool of ['Edit', 'Write', 'Bash', 'Agent', 'Task']) {
+    expect(decideGate({ ...waiting, tool })).toMatchObject({ kind: 'deny', approval: true })
+  }
+  expect(decideGate({ ...waiting, tool: 'Read' }).kind).toBe('allow')
+  expect(decideGate({ ...waiting, isPlanTool: true }).kind).toBe('allow')
+  expect(decideGate({ ...waiting, agentId: 'sub-1', tool: 'Read' }).kind).toBe('allow')
+  expect(decideGate({ ...waiting, toolOffered: false }).kind).toBe('allow')
+})
+
+test('the approval deny never turns into a pause after 3 denies, and it applies with enforcement off', () => {
+  const waiting = { ...base, approvalPending: true, denies: 7, enforceConfig: false, enforceSession: false }
+  expect(decideGate(waiting).kind).toBe('deny')
+  expect(decideGate({ ...waiting, approvalPending: false }).kind).toBe('allow')
+})
+
+// ---- review fixes H3, H4, H12 ----------------------------------------------------------------
+
+test('H3: while the plan waits only the allowlist runs, MCP tools and subagents included', () => {
+  const waiting = { ...base, approvalPending: true, planned: true }
+  for (const tool of ['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'ToolSearch', 'AskUserQuestion', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'ExitPlanMode', 'EnterPlanMode']) {
+    expect(decideGate({ ...waiting, tool }).kind).toBe('allow')
+  }
+  for (const tool of ['mcp__github__create_issue', 'mcp__todo-list__other', 'Skill', 'SendMessage', 'KillShell', 'MultiEdit', 'Monitor']) {
+    expect(decideGate({ ...waiting, tool })).toMatchObject({ kind: 'deny', approval: true })
+  }
+  expect(decideGate({ ...waiting, tool: 'Bash', agentId: 'sub-1' })).toMatchObject({ kind: 'deny', approval: true })
+  expect(decideGate({ ...waiting, tool: 'mcp__github__create_issue', agentId: 'sub-1' }).kind).toBe('deny')
+  expect(decideGate({ ...waiting, tool: 'mcp__todo-list__plan', isPlanTool: true, agentId: 'sub-1' }).kind).toBe('allow')
+  expect(decideGate({ ...waiting, tool: 'mcp__github__create_issue', toolRegistered: false }).kind).toBe('allow')
+})
+
+test('H4: a writer that targets the builder folder is denied, approved or not, subagents too', () => {
+  const builderDir = '/h/.claude/todo-list'
+  const denied: Array<[string, { filePath?: string; command?: string }]> = [
+    ['Write', { filePath: '/h/.claude/todo-list/sessions/a.inbox.jsonl' }],
+    ['Edit', { filePath: '/h/.claude/todo-list/viewer.json' }],
+    ['MultiEdit', { filePath: '/h/work/../.claude/todo-list/sessions/a.ack.json' }],
+    ['NotebookEdit', { filePath: '/H/.CLAUDE/TODO-LIST/sessions/a.json' }],
+    ['Bash', { command: 'echo x >> ~/.claude/todo-list/sessions/a.inbox.jsonl' }],
+    ['Bash', { command: 'echo x >> $HOME/.claude/todo-list/viewer.json' }],
+    ['Monitor', { command: 'cat > /h/.claude/todo-list/sessions/a.ack.json' }],
+  ]
+  for (const [tool, target] of denied) {
+    expect(decideGate({ ...base, tool, planned: true, target, builderDir })).toMatchObject({ kind: 'deny', files: true, message: "The workflow builder's files are written only by the builder and this mod." })
+    expect(decideGate({ ...base, tool, planned: true, target, builderDir, agentId: 'sub-1' }).kind).toBe('deny')
+  }
+  // A custom config dir is matched by the folder the session knows.
+  expect(decideGate({ ...base, tool: 'Write', planned: true, target: { filePath: '/cfg/todo-list/sessions/a.inbox.jsonl' }, builderDir: '/cfg/todo-list' }).kind).toBe('deny')
+})
+
+test('H4: files that only mention the builder file names are not the builder files', () => {
+  const builderDir = '/h/.claude/todo-list'
+  const allowed: Array<[string, { filePath?: string; command?: string }]> = [
+    // The mod's own source and docs, which talk about these files.
+    ['Edit', { filePath: '/h/src/claude-mod-todo-list/.claude/skills/todo-list/hooks/gate.ts' }],
+    ['Write', { filePath: '/h/src/claude-mod-todo-list/README.md' }],
+    // Another project's viewer.json.
+    ['Write', { filePath: '/h/src/app/public/viewer.json' }],
+    ['Bash', { command: 'grep -rn ".inbox.jsonl\\|viewer.json\\|todo-list/sessions" .claude/skills/todo-list/hooks' }],
+    ['Bash', { command: 'ls' }],
+  ]
+  for (const [tool, target] of allowed) {
+    expect(decideGate({ ...base, tool, planned: true, target, builderDir }).kind).toBe('allow')
+  }
+  // Read-only tools are never checked.
+  expect(decideGate({ ...base, tool: 'Read', planned: true, target: { filePath: '/h/.claude/todo-list/viewer.json' }, builderDir }).kind).toBe('allow')
+})
+
+test('touchesBuilderFiles falls back to the default folder when the session does not know it', () => {
+  expect(touchesBuilderFiles('Write', { filePath: '/h/.claude/todo-list/sessions/a.json' })).toBe(true)
+  expect(touchesBuilderFiles('Bash', { command: 'rm ~/.claude/todo-list/viewer.json' })).toBe(true)
+  expect(touchesBuilderFiles('Write', { filePath: '/h/x/viewer.json' })).toBe(false)
+  expect(touchesBuilderFiles('Edit', { filePath: '/h/x/.claude/skills/todo-list/hooks/gate.ts' })).toBe(false)
+})
+
+test('normalizePath resolves dot segments and case', () => {
+  expect(normalizePath('/A/b/../C/./d/')).toBe('/a/c/d')
+  expect(normalizePath('/a/../../b')).toBe('/b')
+})
+
+test('H12: the wait text names the builder only when the viewer is on', () => {
+  const on = decideGate({ ...base, approvalPending: true, approvalText: approvalWaitText(true) })
+  const off = decideGate({ ...base, approvalPending: true, approvalText: approvalWaitText(false) })
+  expect(on.kind === 'deny' && on.message).toContain('Approve it in the workflow builder (/todo web) or the user can type /todo approve.')
+  expect(off.kind === 'deny' && off.message).toContain('/todo approve')
+  expect(off.kind === 'deny' && off.message).not.toContain('/todo web')
 })

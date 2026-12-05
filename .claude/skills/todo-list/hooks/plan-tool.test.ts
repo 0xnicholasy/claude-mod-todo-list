@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { emptyPlan, setPlan } from './plan'
+import { emptyPlan, setPlan, updateNodes } from './plan'
 import type { Plan } from './plan'
 import { applyPlanOp, formatForModel, parsePlanInput, PLAN_INPUT_SCHEMA, PLAN_TOOL_DESCRIPTION, PLAN_TOOL_SHORT_NAME, touchesPlan } from './plan-tool'
 import type { PlanOp } from './plan-tool'
@@ -31,6 +31,7 @@ const realistic: Record<string, unknown> = {
   add: { op: 'add', parent: '2', nodes: [{ title: 'Stream' }] },
   update: { op: 'update', updates: [{ id: '1', status: 'completed' }, { id: '2.1', status: 'blocked', note: 'flag name?' }] },
   remove: { op: 'remove', id: '2.1' },
+  move: { op: 'move', id: '2.1', parent: '1', index: 0 },
   show: { op: 'show' },
 }
 
@@ -48,6 +49,7 @@ test('each op parses from a realistic raw object', () => {
     updates: [{ id: '1', status: 'completed' }, { id: '2.1', status: 'blocked', note: 'flag name?' }],
   })
   expect(parsed(realistic.remove)).toEqual({ op: 'remove', id: '2.1' })
+  expect(parsed(realistic.move)).toEqual({ op: 'move', id: '2.1', parent: '1', index: 0 })
   expect(parsed(realistic.show)).toEqual({ op: 'show' })
 })
 
@@ -73,22 +75,20 @@ test('the schema nests children to depth 3 without $ref', () => {
   expect(depth).toBe(3)
 })
 
-test('the description is 3 to 6 sentences covering the plan rules', () => {
+test('the description is 3 to 12 sentences covering the plan rules and the workflow fields', () => {
   const sentences = PLAN_TOOL_DESCRIPTION.split(/(?<=\.)\s+/)
-  expect(sentences.length >= 3 && sentences.length <= 6).toBe(true)
-  for (const word of ['set', 'in_progress', 'completed', 'blocked', 'skipped', 'note', 'add']) expect(PLAN_TOOL_DESCRIPTION).toContain(word)
+  expect(sentences.length >= 3 && sentences.length <= 12).toBe(true)
+  for (const word of ['set', 'in_progress', 'completed', 'blocked', 'skipped', 'note', 'add', 'detail', 'doneWhen', 'owner', 'move', 'approval']) expect(PLAN_TOOL_DESCRIPTION).toContain(word)
 })
 
 test('missing op, a wrong-typed field and depth 4 each give a specific error', () => {
-  expect(errorOf({ title: 'x', nodes: [] })).toBe('Error: missing "op"; use one of set, add, update, remove, show')
+  expect(errorOf({ title: 'x', nodes: [] })).toBe('Error: missing "op"; use one of set, add, update, remove, move, show')
   expect(errorOf('set')).toContain('got a string')
   expect(errorOf({ op: 'set', title: 'T', nodes: [{ title: 5 }] })).toBe('Error: nodes[0].title must be a string, got a number')
   expect(errorOf({ op: 'update', updates: [{ id: '1', status: 'done' }] })).toContain('updates[0].status "done" is unknown')
   expect(errorOf({ op: 'remove', id: 3 })).toBe('Error: op remove needs an "id" string, got a number')
   const deep = { title: 'a', children: [{ title: 'b', children: [{ title: 'c', children: [{ title: 'd' }] }] }] }
   expect(errorOf({ op: 'set', title: 'T', nodes: [deep] })).toContain('nodes[0].children[0].children[0].children is too deep')
-  expect(errorOf({ op: 'add', parent: '1.2', nodes: [{ title: 'x', children: [{ title: 'y' }] }] })).toContain('too deep')
-  expect(errorOf({ op: 'add', parent: '1.2.3', nodes: [{ title: 'x' }] })).toContain('already at depth 3')
 })
 
 test('formatForModel lists every id and status word with no ANSI and a header', () => {
@@ -204,4 +204,58 @@ test('formatForModel marks a parallel parent and the schema offers parallel at e
   expect(formatForModel(plan.plan)).toContain('1 [pending] Group [parallel]')
   expect(formatForModel(plan.plan)).not.toContain('1.1 [pending] A [parallel]')
   expect(JSON.stringify(PLAN_INPUT_SCHEMA).split('"parallel"').length - 1).toBe(4)
+})
+
+test('formatForModel gives every node id, status and owner, but how and done-when only for the working step and the first pending leaf', () => {
+  const nodes = [
+    { title: 'Pay', owner: 'user' as const, detail: 'card in the vault', doneWhen: 'receipt saved' },
+    { title: 'Code', detail: 'write the parser', doneWhen: 'tests pass' },
+    { title: 'Docs', detail: 'later step how', doneWhen: 'later done' },
+  ]
+  const set = built(setPlan(emptyPlan(), 'P', nodes, 1))
+  const running = built(updateNodes(set, [{ id: '2', status: 'in_progress' }], 2))
+  const text = formatForModel(running)
+  expect(text).toContain('1 [pending] (owner: user) Pay')
+  expect(text).toContain('how: card in the vault')
+  expect(text).toContain('how: write the parser')
+  expect(text).toContain('done when: tests pass')
+  expect(text).not.toContain('later step how')
+  expect(text).toContain('op "show" with an id')
+})
+
+test('show with an id returns that step in full and an unknown id is an error', () => {
+  const plan = built(setPlan(emptyPlan(), 'P', [{ title: 'Pay', owner: 'both', detail: 'line one\nline two', doneWhen: 'done' }], 1))
+  const out = applyPlanOp(plan, { op: 'show', id: '1' }, 2)
+  if ('error' in out) throw new Error(out.error)
+  expect(out.text).toContain('owner: both')
+  expect(out.text).toContain('How: line one\nline two')
+  expect(out.text).toContain('Done when: done')
+  expect('error' in applyPlanOp(plan, { op: 'show', id: '7' }, 2)).toBe(true)
+})
+
+test('the move op moves a node and Claude cannot mark a user-owned step done through the tool', () => {
+  const plan = built(setPlan(emptyPlan(), 'P', [{ title: 'A' }, { title: 'B', owner: 'user' }], 1))
+  const moved = applyPlanOp(plan, parsed({ op: 'move', id: '2', index: 0 }), 2)
+  if ('error' in moved) throw new Error(moved.error)
+  expect(moved.plan.nodes.map(n => n.title)).toEqual(['B', 'A'])
+  const refused = applyPlanOp(plan, parsed({ op: 'update', updates: [{ id: '2', status: 'completed' }] }), 2)
+  expect(refused).toEqual({ error: 'Error: Step 2 is owned by the user. They mark it done in the workflow builder; wait for them or ask them.' })
+})
+
+test('H14: the depth of an add is judged from the plan, so a parent too deep is refused by the plan and a moved node keeps its room', () => {
+  const plan = built(setPlan(emptyPlan(), 'P', [{ title: 'A', children: [{ title: 'B', children: [{ title: 'C' }] }] }], 1))
+  const parsed = parsePlanInput({ op: 'add', parent: '1.1', nodes: [{ title: 'x', children: [{ title: 'y' }] }] })
+  if ('error' in parsed) throw new Error(parsed.error)
+  expect(applyPlanOp(plan, parsed.parsed, 2)).toMatchObject({ error: expect.stringContaining('deeper than 3') })
+  const atThree = parsePlanInput({ op: 'add', parent: '1.1.1', nodes: [{ title: 'x' }] })
+  if ('error' in atThree) throw new Error(atThree.error)
+  expect(applyPlanOp(plan, atThree.parsed, 2)).toMatchObject({ error: expect.stringContaining('already at depth 3') })
+})
+
+test('H1: the plan tool answer names the step whose work moved when a leaf gains a sub-step', () => {
+  const plan = built(setPlan(emptyPlan(), 'P', [{ title: 'Four', detail: 'how' }], 1))
+  const parsed = parsePlanInput({ op: 'add', parent: '1', nodes: [{ title: 'Sub' }] })
+  if ('error' in parsed) throw new Error(parsed.error)
+  const out = applyPlanOp(plan, parsed.parsed, 2)
+  expect('text' in out && out.text).toContain("1's own work moved to 1.2")
 })

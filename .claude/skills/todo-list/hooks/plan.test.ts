@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import {
   activeLeaves,
   addNodes,
+  moveNode,
   currentNode,
   emptyPlan,
   hasUnfinished,
@@ -70,7 +71,7 @@ test('update sets leaf status, title and note; an empty note clears it; a parent
   expect(node).toMatchObject({ status: 'blocked', note: 'flag name?', title: 'Read it', updatedAt: 5 })
   const cleared = ok(updateNodes(next, [{ id: '1', note: '' }], 6))
   expect(cleared.nodes.find(n => n.id === '1')?.note).toBeUndefined()
-  expect(err(updateNodes(plan, [{ id: '2', status: 'completed' }], 2))).toContain('has children')
+  expect(err(updateNodes(plan, [{ id: '2', status: 'completed' }], 2))).toContain('has sub-steps')
 })
 
 test('remove drops the subtree and reports an unknown id', () => {
@@ -113,7 +114,7 @@ test('limits: depth 3, 60 nodes, title 120 characters, note 200 characters', () 
   expect(err(setPlan(emptyPlan(), 'P', deep, 1))).toContain('deeper than 3')
 
   const base = ok(setPlan(emptyPlan(), 'P', sample, 1))
-  expect(err(addNodes(base, '2.1.1', [{ title: 'too deep' }], 2))).toContain('deeper than 3')
+  expect(err(addNodes(base, '2.1.1', [{ title: 'too deep' }], 2))).toContain('depth 3')
 
   const many = Array.from({ length: 61 }, (_, i) => ({ title: `n${i}` }))
   expect(err(setPlan(emptyPlan(), 'P', many, 1))).toContain('limit is 60')
@@ -153,7 +154,7 @@ test('set keeps todo and task nodes and numbers new top-level ids after them', (
   const kept: Plan = {
     title: 'old',
     nodes: [{ id: '1', parentId: null, title: 'from TodoWrite', status: 'pending', source: 'todo', updatedAt: 0 }],
-    issued: [],
+    issued: [], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 },
   }
   const plan = ok(setPlan(kept, 'New', [{ title: 'planned' }], 5))
   expect(plan.nodes.map(n => [n.id, n.source])).toEqual([['1', 'todo'], ['2', 'plan']])
@@ -283,4 +284,131 @@ test('removing the last child of a parallel parent clears its parallel flag', ()
   expect(flag(plan, '1')).toBe(true)
   plan = ok(removeNode(plan, '1.2', 3))
   expect(flag(plan, '1')).toBeUndefined()
+})
+
+// ---- workflow builder fields -----------------------------------------------------------------
+
+const idsOf = (p: Plan): string[] => p.nodes.map(n => n.id)
+
+test('move reorders and re-parents a subtree, keeps ids and lists siblings in the new order', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', sample, 1))
+  const moved = ok(moveNode(plan, '3', '2', 0, 2))
+  expect(idsOf(moved)).toEqual(['1', '2', '3', '2.1', '2.1.1', '2.2'])
+  expect(moved.nodes.find(n => n.id === '3')?.parentId).toBe('2')
+  const top = ok(moveNode(moved, '2.2', null, 0, 3))
+  expect(idsOf(top)).toEqual(['2.2', '1', '2', '3', '2.1', '2.1.1'])
+})
+
+test('move rejects a cycle and a tree deeper than 3 levels, and leaves the plan alone', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', sample, 1))
+  expect(err(moveNode(plan, '2', '2.1.1', 0, 2))).toContain('inside the step being moved')
+  expect(err(moveNode(plan, '2', '2', 0, 2))).toContain('inside the step being moved')
+  // "2" has height 3, so it cannot sit under "1" (depth 2 for it, 4 for its deepest child).
+  expect(err(moveNode(plan, '2', '1', 0, 2))).toContain('limit is 3')
+  expect(err(moveNode(plan, '3', '2.1.1', 0, 2))).toContain('limit is 3')
+  expect(err(moveNode(plan, '9', null, 0, 2))).toContain('unknown id')
+})
+
+test('a node moved out of its id path still counts depth, sorting and removal by parent links', () => {
+  let plan = ok(setPlan(emptyPlan(), 'P', sample, 1))
+  plan = ok(moveNode(plan, '2.1', null, 1, 2))
+  // "2.1" is top level now, so a child fits under its child "2.1.1".
+  plan = ok(addNodes(plan, '2.1.1', [{ title: 'Deep' }], 3))
+  expect(err(addNodes(plan, '2.1.1.1', [{ title: 'Too deep' }], 4))).toContain('depth 3')
+  plan = ok(removeNode(plan, '2.1', 5))
+  expect(plan.nodes.some(n => n.id.startsWith('2.1'))).toBe(false)
+  expect(idsOf(plan)).toEqual(['1', '2', '2.2', '3'])
+})
+
+test('Claude cannot change the status of a user-owned step, the user can, and other fields stay editable', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'Pay', owner: 'user' }, { title: 'Code' }], 1))
+  expect(err(updateNodes(plan, [{ id: '1', status: 'completed' }], 2))).toBe(
+    'Step 1 is owned by the user. They mark it done in the workflow builder; wait for them or ask them.',
+  )
+  expect(status(ok(updateNodes(plan, [{ id: '1', status: 'completed' }], 2, 'user')), '1')).toBe('completed')
+  const edited = ok(updateNodes(plan, [{ id: '1', title: 'Pay the invoice', detail: 'Use the card\nin the vault' }], 2))
+  expect(edited.nodes[0]).toMatchObject({ title: 'Pay the invoice', detail: 'Use the card\nin the vault', owner: 'user' })
+})
+
+test('detail and doneWhen are length-limited and an update can clear them', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', detail: 'how', doneWhen: 'it works' }], 1))
+  expect(plan.nodes[0]).toMatchObject({ detail: 'how', doneWhen: 'it works' })
+  expect(err(setPlan(emptyPlan(), 'P', [{ title: 'A', detail: 'x'.repeat(2001) }], 1))).toContain('limit is 2000')
+  expect(err(setPlan(emptyPlan(), 'P', [{ title: 'A', doneWhen: 'x'.repeat(401) }], 1))).toContain('limit is 400')
+  const cleared = ok(updateNodes(plan, [{ id: '1', detail: '', doneWhen: '' }], 2))
+  expect(cleared.nodes[0]?.detail).toBeUndefined()
+  expect(cleared.nodes[0]?.doneWhen).toBeUndefined()
+})
+
+// ---- review fixes H1, H2, H5, H14 ------------------------------------------------------------
+
+const notesOf = (r: PlanResult): string[] => ('plan' in r ? (r.notes ?? []) : [])
+
+test('H1: a leaf with its own work that gains a first child hands that work to a new first sub-step', () => {
+  const base = ok(setPlan(emptyPlan(), 'P', [{ title: 'Step', detail: 'how', doneWhen: 'done', owner: 'user' }], 1))
+  const started = ok(updateNodes(base, [{ id: '1', status: 'in_progress' }], 2, 'user'))
+  const added = addNodes(started, '1', [{ title: 'Sub' }], 3, 'user')
+  const next = ok(added)
+  const first = next.nodes.filter(n => n.parentId === '1').sort((a, b) => (a.order ?? 0) - (b.order ?? 0))[0]
+  expect(first).toMatchObject({ id: '1.2', title: 'Step', detail: 'how', doneWhen: 'done', owner: 'user', status: 'in_progress' })
+  const parent = next.nodes.find(n => n.id === '1')
+  expect(parent?.detail).toBeUndefined()
+  expect(parent?.owner).toBeUndefined()
+  expect(parent?.title).toBe('Step')
+  expect(notesOf(added)[0]).toContain("1's own work moved to 1.2")
+  // A leaf with nothing of its own is not split.
+  const plain = ok(setPlan(emptyPlan(), 'P', [{ title: 'Step' }], 1))
+  expect(ids(ok(addNodes(plain, '1', [{ title: 'Sub' }], 2)))).toEqual(['1', '1.1'])
+})
+
+test('H1: moving a node under a leaf with work splits that leaf too', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', detail: 'how' }, { title: 'B' }], 1))
+  const moved = moveNode(plan, '2', '1', 0, 2, 'user')
+  const next = ok(moved)
+  expect(next.nodes.find(n => n.id === '1.1')).toMatchObject({ title: 'A', detail: 'how' })
+  expect(next.nodes.filter(n => n.parentId === '1').map(n => n.id).sort()).toEqual(['1.1', '2'])
+  expect(notesOf(moved)).toHaveLength(1)
+})
+
+test('H1: updating a step that became a group names its sub-steps and says nothing was applied', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'G', children: [{ title: 'a', owner: 'user' }, { title: 'b' }] }, { title: 'Other' }], 1))
+  const message = err(updateNodes(plan, [{ id: '2', status: 'completed' }, { id: '1', status: 'in_progress' }], 2))
+  expect(message).toBe('"1" has sub-steps (1.1 owner user, 1.2), so its status comes from them; update a leaf. Nothing in this update was applied.')
+})
+
+test('H2: Claude cannot flip a user-owned step to itself and then complete it, in one batch or two', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'Review', owner: 'user' }], 1))
+  expect(err(updateNodes(plan, [{ id: '1', owner: 'claude' }, { id: '1', status: 'completed' }], 2))).toContain('owned by the user')
+  expect(err(updateNodes(plan, [{ id: '1', owner: 'both' }], 2))).toContain('owner cannot be changed')
+  expect('plan' in updateNodes(plan, [{ id: '1', owner: 'claude' }], 2, 'user')).toBe(true)
+})
+
+test('H2: Claude cannot remove a user-owned step or a group that holds one; the user can', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'G', children: [{ title: 'Mine', owner: 'user' }] }], 1))
+  expect(err(removeNode(plan, '1.1', 2))).toContain('owned by the user')
+  expect(err(removeNode(plan, '1', 2))).toContain('owned by the user')
+  expect('plan' in removeNode(plan, '1.1', 2, 'user')).toBe(true)
+})
+
+test('H5: Claude cannot set a plan the user has worked in, and a set never reuses an issued id', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'A' }, { title: 'B' }], 1))
+  const edited = ok(updateNodes(plan, [{ id: '1', title: 'Mine' }], 2, 'user'))
+  expect(err(setPlan(edited, 'Q', [{ title: 'New' }], 3))).toBe(
+    'The user has edited this plan in the workflow builder. Use add, update, remove or move instead of set.',
+  )
+  // Ids carry over a set when the user did not touch the plan.
+  const again = ok(setPlan(plan, 'Q', [{ title: 'New' }], 3))
+  expect(ids(again)).toEqual(['3'])
+  expect(again.structureRev).toBe(1)
+})
+
+test('H14: depth follows the parent chain, not the id text', () => {
+  const plan = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', children: [{ title: 'B', children: [{ title: 'C' }] }] }], 1))
+  // 1.1.1 moved to the top level keeps its long id but is at depth 1: it can take children again.
+  const top = ok(moveNode(plan, '1.1.1', null, 0, 2))
+  expect('plan' in addNodes(top, '1.1.1', [{ title: 'D', children: [{ title: 'E' }] }], 3)).toBe(true)
+  // A short id placed at depth 3 cannot.
+  const flat = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', children: [{ title: 'B', children: [{ title: 'C' }] }] }, { title: 'Z' }], 1))
+  const deep = ok(moveNode(flat, '2', '1.1', 0, 2))
+  expect(err(addNodes(deep, '2', [{ title: 'x' }], 3))).toContain('depth 3')
 })

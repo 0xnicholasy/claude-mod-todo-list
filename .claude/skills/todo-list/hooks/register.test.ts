@@ -27,12 +27,70 @@ const SHOW = { tool: TOOL, op: 'show' }
 let seenIds: string[] = []
 const lastId = (): string => seenIds.at(-1) ?? ''
 
+// What the host answers beneath the snapshot writer: environment variables by name, the files the
+// mod wrote, and every command it ran. A test sets `env` after `setup`; the handlers read it per call.
+let env: Record<string, string> = {}
+let files: Array<{ path: string; text: string }> = []
+// Files the mod can read back (the viewer's inbox, the ack it wrote), by path.
+let disk: Record<string, string> = {}
+let commands: string[][] = []
+type RunResult = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean }
+const ran = (exitCode: number, stdout = '', stderr = ''): RunResult => ({ exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false })
+let runResult: RunResult = ran(0)
+// Programs whose launch rejects (not installed, or timed out), by name, with the error text.
+let runFails: Record<string, string> = {}
+// How long each coming fs.write waits before it lands, in microtask turns and in call order; an empty list means no wait.
+let fsDelays: number[] = []
+let fsFail = false
+// No timers in the test types (types: []), so a wait is a count of microtask turns.
+const turns = async (count: number): Promise<void> => {
+  for (let i = 0; i < count; i += 1) await Promise.resolve()
+}
+const settleLong = async (): Promise<void> => {
+  for (let i = 0; i < 5; i += 1) await settle()
+}
+const TOKEN_URL = 'http://127.0.0.1:47390/?c=abcdefghij0123456789_-ABCDEF'
+
 // The world beneath the mod: a clock, a log sink and a status recorder.
 const setup = (on: On): { logs: string[]; statuses: Array<string | undefined> } => {
   const logs: string[] = []
   const statuses: Array<string | undefined> = []
   seenIds = []
+  env = {}
+  files = []
+  disk = {}
+  commands = []
+  runResult = ran(0)
+  runFails = {}
+  fsDelays = []
+  fsFail = false
   mock.clock(on)
+  on('session.id', async () => ({ value: 'sess-1' }))
+  on('session.cwd', async () => ({ value: '/work/app' }))
+  on('process.run', async (_$, e) => {
+    commands.push([...e.argv])
+    const [program, name] = e.argv
+    if (program !== undefined && runFails[program] !== undefined) throw new Error(runFails[program])
+    if (program === 'printenv') {
+      const value = env[name ?? '']
+
+      return { value: ran(value === undefined ? 1 : 0, value === undefined ? '' : `${value}\n`) }
+    }
+    if (program === 'uname') return { value: ran(0, 'Darwin\n') }
+
+    return { value: runResult }
+  })
+  on('fs.write', async (_$, e) => {
+    if (fsFail) throw new Error('disk full')
+    const delay = fsDelays.shift() ?? 0
+    if (delay > 0) await turns(delay)
+    files.push({ path: e.path, text: e.text })
+    disk[e.path] = e.text
+
+    return { value: undefined }
+  })
+  on('fs.exists', async (_$, e) => ({ value: disk[e.path] !== undefined }))
+  on('fs.read', async (_$, e) => ({ value: disk[e.path] ?? '' }))
   on('tool.call', async (_$, e, next) => {
     seenIds.push(e.tool_use_id)
 
@@ -198,7 +256,7 @@ test('/todo with no args opens the pane', async ($, on) => {
   expect(opened).toEqual(['todo'])
 })
 
-test('the first prompt opens an unplaced pane once, and later prompts leave it closed', async ($, on) => {
+test('the first prompt opens an unplaced pane once, and later prompts leave it closed', { options: { autoOpenPane: true } }, async ($, on) => {
   setup(on)
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('command.register', async () => ({ value: { command: 'todo' } }))
@@ -780,7 +838,7 @@ const gateSetup = async (
 const EDIT = { tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' } as const
 const isDenied = (out: { deny?: string }): boolean => out.deny !== undefined
 
-test('gate: Edit is denied before a plan and allowed after a set', async ($, on) => {
+test('gate: Edit is denied before a plan and allowed after a set', { options: { approval: false } }, async ($, on) => {
   const { toasts } = await gateSetup($, on)
   await $.turn.start({ text: 'edit a file', turnId: 't1' })
   const denied = await $.tool.call(EDIT)
@@ -943,7 +1001,7 @@ const missSetup = async ($: Engine, on: On, count: number, swapTo: number): Prom
   return world
 }
 
-test('mirror: a TaskCreate that errors on the first attempt and fits on the retry is mirrored', async ($, on) => {
+test('mirror: a TaskCreate that errors on the first attempt and fits on the retry is mirrored', { options: { approval: false } }, async ($, on) => {
   const { statuses, logs } = await missSetup($, on, 60, 30)
   await $.tool.call(CREATE)
   await finish($, 'TaskCreate', { subject: 'Write docs', activeForm: 'Writing docs' }, CREATED)
@@ -989,7 +1047,7 @@ const clearSession = (
 ): ReturnType<Engine['session']['end']> =>
   $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } } as Parameters<typeof $.session.end>[0])
 
-test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the plan unchanged', async ($, on) => {
+test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the plan unchanged', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   const { toasts } = await gateSetup($, on)
   const before = await fullPlan($)
@@ -998,7 +1056,7 @@ test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the 
   expect(String((await $.tool.call(SHOW)).result)).toBe(before)
 })
 
-test('drop toast: the toast text carries no subject or title from the input', async ($, on) => {
+test('drop toast: the toast text carries no subject or title from the input', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   const { toasts } = await gateSetup($, on)
   await fullPlan($)
@@ -1009,7 +1067,7 @@ test('drop toast: the toast text carries no subject or title from the input', as
   expect(toasts[0]).not.toMatch(/\d/)
 })
 
-test('drop toast: two concurrent failures show one toast, even when both read the flag as false', async ($, on) => {
+test('drop toast: two concurrent failures show one toast, even when both read the flag as false', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   // `hold` makes the first two reads of the flag wait, so both callers see false before either
   // writes. Only a compare-and-set claim then lets exactly one of them toast; a read-then-write
@@ -1051,7 +1109,7 @@ test('drop toast: a TaskUpdate the tool reported as failed shows no toast and ke
   expect(toasts).toEqual([dropToast(DROPPED_UNRECOGNISED)])
 })
 
-test('drop toast: a session clear re-arms it, any other session end does not', async ($, on) => {
+test('drop toast: a session clear re-arms it, any other session end does not', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
   const { toasts } = await gateSetup($, on)
@@ -1319,4 +1377,154 @@ test('a saved accent is reapplied at the first turn after /clear resets the atom
   expect(await drawPane($)).toContain(DEFAULT_COLOR)
   await $.turn.start({ text: 'go', turnId: 't1' })
   expect(await drawPane($)).toContain('"color":"magenta"')
+})
+
+// The web viewer: the snapshot writer, the pane opt-in and /todo web.
+const startInteractive = async ($: Engine, on: On): Promise<string[]> => {
+  const opened: string[] = []
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true as const } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+
+  return opened
+}
+
+test('the pane does not open at session.start by default', async ($, on) => {
+  setup(on)
+  expect(await startInteractive($, on)).toEqual([])
+})
+
+test('the pane opens at session.start when autoOpenPane is on', { options: { autoOpenPane: true } }, async ($, on) => {
+  setup(on)
+  expect(await startInteractive($, on)).toEqual(['todo'])
+})
+
+test('/todo with an unknown argument lists the web subcommand', async ($, on) => {
+  setup(on)
+  expect((await $.command.run(todo('nope'))).text).toContain('/todo web')
+})
+
+test('a plan change writes the session snapshot once, and session.end writes the ended record', { options: { approval: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  const path = '/cfg/todo-list/sessions/sess-1.json'
+  expect(files.map(f => f.path)).toEqual([path])
+  await $.tool.call(SET)
+  await settleLong()
+  const live = JSON.parse(files.at(-1)?.text ?? '{}') as { ended: boolean; project: string; plan: { title: string; nodes: unknown[] } }
+  expect(live).toMatchObject({ ended: false, project: 'app', plan: { title: 'Add README section' } })
+  expect(live.plan.nodes).toHaveLength(4)
+  const writes = files.length
+  await $.tool.call(SHOW)
+  await settleLong()
+  expect(files).toHaveLength(writes)
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, plan: { title: 'Add README section' } })
+})
+
+test('a session title from UserPromptSubmit or SessionStart lands in the written snapshot, and the events pass through', { options: { approval: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('classic.SessionStart', async () => ({}))
+  on('classic.UserPromptSubmit', async () => ({}))
+  await startInteractive($, on)
+  const lastName = (): string => (JSON.parse(files.at(-1)?.text ?? '{}') as { name?: string }).name ?? 'missing'
+  expect(lastName()).toBe('')
+  const writes = files.length
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: '  Fix the\nlogin bug ' })
+  await settleLong()
+  expect(lastName()).toBe('Fix the login bug')
+  expect(files.length).toBe(writes + 1)
+  // The same title again writes nothing; an empty or missing one keeps the name.
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: 'Fix the login bug' })
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: '' })
+  await $.classic.UserPromptSubmit({ prompt: 'hi' })
+  await settleLong()
+  expect(files.length).toBe(writes + 1)
+  await $.classic.SessionStart({ source: 'resume', session_title: 'Renamed' })
+  await settleLong()
+  expect(lastName()).toBe('Renamed')
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, name: 'Renamed' })
+})
+
+test('webViewer false writes no snapshot', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  await $.tool.call(SET)
+  await settleLong()
+  expect(files).toEqual([])
+})
+
+test('/todo web starts the viewer, opens the browser and answers the address', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const out = await $.command.run(todo('web'))
+  expect(out.text).toBe(`Plan viewer: ${TOKEN_URL}`)
+  const started = commands.find(c => c[0] === 'node')
+  expect(started?.slice(2)).toEqual(['--ensure', '--dir', '/cfg/todo-list/sessions'])
+  expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
+})
+
+test('/todo web reports why the viewer did not start', async ($, on) => {
+  setup(on)
+  env = { HOME: '/home/me' }
+  runResult = ran(1, '', 'port busy\n')
+  expect((await $.command.run(todo('web'))).text).toBe('The viewer did not start: port busy')
+  expect(commands.some(c => c[0] === 'bun')).toBe(false)
+})
+
+test('/todo web falls through to bun only when node cannot start', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  expect((await $.command.run(todo('web'))).text).toBe(`Plan viewer: ${TOKEN_URL}`)
+  expect(commands.some(c => c[0] === 'bun')).toBe(true)
+})
+
+test('/todo web says Node.js is missing only when both runtimes are missing', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
+  expect((await $.command.run(todo('web'))).text).toBe('Node.js was not found on PATH; install Node 18+ to use /todo web.')
+})
+
+test('overlapping snapshot writes and the tombstone settle on the tombstone with the latest plan', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  // The next write lands many turns late, behind the later ones.
+  fsDelays = [600]
+  await $.tool.call(SET)
+  await $.tool.call({ ...SET, title: 'Second' })
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  await settleLong()
+  await settleLong()
+  expect(files.length).toBeGreaterThan(2)
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, plan: { title: 'Second' } })
+})
+
+test('a failing snapshot write leaves the status line and the gate working', async ($, on) => {
+  const { statuses, logs } = setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('tool.call', { tool: 'Edit' }, async () => ({ result: 'edited' }))
+  await startInteractive($, on)
+  fsFail = true
+  await $.tool.call(SET)
+  await settleLong()
+  expect(statuses.at(-1)).toBe('Plan 0/3 · Outline')
+  expect(logs.some(l => l.includes('snapshot threw'))).toBe(true)
+  const allowed = await $.tool.call({ tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' })
+  expect(allowed.deny).toBeUndefined()
 })

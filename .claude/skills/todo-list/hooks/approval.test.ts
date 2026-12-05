@@ -1,0 +1,136 @@
+import { expect, test } from 'claude-code/testing'
+import { approvalRequired, approvePlan, awaitingApproval, commit, STALE_REV_TEXT } from './approval'
+import { addNodes, emptyPlan, moveNode, removeNode, setPlan, updateNodes } from './plan'
+import type { NodeUpdate, Plan, PlanResult } from './plan'
+
+const ok = (r: PlanResult): Plan => {
+  if ('error' in r) throw new Error(r.error)
+
+  return r.plan
+}
+
+// A plan Claude wrote and the user approved.
+const approved = (): Plan => {
+  const drafted = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One' }, { title: 'Two' }], 1)), 'claude', 1)
+  const done = approvePlan(drafted, drafted.rev, 2)
+  if ('error' in done) throw new Error(done.error)
+
+  return done.plan
+}
+const change = (plan: Plan, updates: NodeUpdate[], actor: 'claude' | 'user'): Plan =>
+  commit(plan, ok(updateNodes(plan, updates, 5, actor)), actor, 5)
+
+test('approval is required only with the option, the session switch and a person at the session', () => {
+  const on = { config: true, session: true, interactive: true }
+  expect(approvalRequired(on)).toBe(true)
+  expect(approvalRequired({ ...on, config: false })).toBe(false)
+  expect(approvalRequired({ ...on, session: false })).toBe(false)
+  expect(approvalRequired({ ...on, interactive: false })).toBe(false)
+})
+
+test('a plan written by Claude is a draft with rev 1, and approval fixes the approved rev', () => {
+  const draft = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One' }], 1)), 'claude', 1)
+  expect(draft.rev).toBe(1)
+  expect(draft.approval.state).toBe('draft')
+  expect(awaitingApproval(draft, true)).toBe(true)
+  expect(awaitingApproval(draft, false)).toBe(false)
+  const done = approved()
+  expect(done.approval).toEqual({ state: 'approved', approvedRev: 1, approvedAt: 2 })
+  expect(awaitingApproval(done, true)).toBe(false)
+})
+
+test('a title change by Claude on an approved plan makes it a draft, a status or note change does not', () => {
+  const plan = approved()
+  const progress = change(plan, [{ id: '1', status: 'in_progress', note: 'going' }], 'claude')
+  expect(progress.approval.state).toBe('approved')
+  expect(progress.rev).toBe(plan.rev + 1)
+  const renamed = change(plan, [{ id: '1', title: 'One, redone' }], 'claude')
+  expect(renamed.approval.state).toBe('draft')
+  expect(change(plan, [{ id: '1', detail: 'new how' }], 'claude').approval.state).toBe('draft')
+  expect(change(plan, [{ id: '1', owner: 'user' }], 'claude').approval.state).toBe('draft')
+})
+
+test('a change by the user never changes the approval state', () => {
+  const plan = approved()
+  expect(change(plan, [{ id: '1', title: 'Mine' }], 'user').approval).toEqual(plan.approval)
+  const draft = change(plan, [{ id: '1', title: 'Claude again' }], 'claude')
+  expect(change(draft, [{ id: '1', title: 'Mine' }], 'user').approval.state).toBe('draft')
+})
+
+test('a step Claude adds or removes through a mirror is a change, a mirror that only moves statuses is not', () => {
+  const plan = approved()
+  const withTodo: Plan = { ...plan, nodes: [...plan.nodes, { id: '3', parentId: null, title: 'Doc', status: 'pending', source: 'todo', updatedAt: 1 }] }
+  const added = commit(plan, withTodo, 'claude', 3)
+  // Adding keeps an approved plan approved (the new step is marked); removing a step voids it.
+  expect(added.approval.state).toBe('approved')
+  expect(added.nodes.find(n => n.source === 'todo')?.addedAfterApproval).toBe(true)
+  expect(commit(added, { ...added, nodes: added.nodes.filter(n => n.source !== 'todo') }, 'claude', 4).approval.state).toBe('draft')
+  const again: Plan = { ...added, approval: { state: 'approved', approvedRev: added.rev, approvedAt: 3 } }
+  const reMirrored: Plan = {
+    ...again,
+    nodes: again.nodes.map(n => (n.source === 'todo' ? { ...n, id: '9', status: 'completed' as const } : n)),
+  }
+  expect(commit(again, reMirrored, 'claude', 5).approval.state).toBe('approved')
+})
+
+test('a stale rev is rejected and the plan stays as it was', () => {
+  const plan = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One' }], 1)), 'claude', 1)
+  const moved = change(plan, [{ id: '1', title: 'Changed' }], 'claude')
+  const result = approvePlan(moved, plan.rev, 9)
+  expect(result).toEqual({ error: STALE_REV_TEXT })
+  expect(moved.approval.state).toBe('draft')
+})
+
+test('a change that alters nothing returns the same plan and does not bump rev', () => {
+  const plan = approved()
+  expect(commit(plan, { ...plan, nodes: plan.nodes.map(n => ({ ...n, updatedAt: 99 })) }, 'claude', 9)).toBe(plan)
+})
+
+// ---- review fixes H7, H8, H11 ----------------------------------------------------------------
+
+test('H7: approving the revision the user looked at works after their own edits, not after a Claude change', () => {
+  const plan = approved()
+  const draft = change(plan, [{ id: '1', title: 'Claude again' }], 'claude')
+  const looked = draft.rev
+  const edited = change(draft, [{ id: '2', title: 'Mine' }], 'user')
+  const done = approvePlan(edited, looked, 5)
+  expect('plan' in done && done.plan.approval.state).toBe('approved')
+  const claudeAgain = change(edited, [{ id: '1', title: 'Claude once more' }], 'claude')
+  expect(approvePlan(claudeAgain, looked, 6)).toEqual({ error: STALE_REV_TEXT })
+  expect(approvePlan(edited, edited.rev + 1, 6)).toEqual({ error: STALE_REV_TEXT })
+})
+
+test('H8: after approval Claude adding steps keeps the approval and marks them; changing or removing one voids it', () => {
+  const plan = approved()
+  const next = ok(addNodes(plan, null, [{ title: 'Extra' }], 3))
+  const added = commit(plan, next, 'claude', 3)
+  expect(added.approval.state).toBe('approved')
+  expect(added.nodes.find(n => n.title === 'Extra')?.addedAfterApproval).toBe(true)
+  expect(added.nodes.find(n => n.title === 'One')?.addedAfterApproval).toBeUndefined()
+  expect(change(added, [{ id: '1', doneWhen: 'x' }], 'claude').approval.state).toBe('draft')
+  expect(commit(added, ok(removeNode(added, '1', 4)), 'claude', 4).approval.state).toBe('draft')
+  expect(commit(added, ok(moveNode(added, '1', null, 5, 4)), 'claude', 4).approval.state).toBe('draft')
+  // A later approval clears the marks.
+  const re = change(added, [{ id: '1', title: 'Changed' }], 'claude')
+  const signed = approvePlan(re, re.rev, 9)
+  expect('plan' in signed && signed.plan.nodes.some(n => n.addedAfterApproval === true)).toBe(false)
+})
+
+test('H8: adding a sub-step under a step with work keeps the approval (the split moves its work)', () => {
+  const plan = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One', detail: 'how' }], 1)), 'claude', 1)
+  const signed = approvePlan(plan, plan.rev, 2)
+  if ('error' in signed) throw new Error(signed.error)
+  const next = ok(addNodes(signed.plan, '1', [{ title: 'Sub' }], 3))
+  expect(commit(signed.plan, next, 'claude', 3).approval.state).toBe('approved')
+})
+
+test('H8: a set after approval voids it', () => {
+  const plan = approved()
+  expect(commit(plan, ok(setPlan(plan, 'Other', [{ title: 'New' }], 3)), 'claude', 3).approval.state).toBe('draft')
+})
+
+test('H11: a plan read from an older atom without approval counts as not awaiting', () => {
+  const { approval: _gone, ...old } = approved()
+  expect(awaitingApproval(old as Plan, true)).toBe(false)
+  expect(commit(old as Plan, { ...(old as Plan), title: 'Renamed' }, 'claude', 3).approval.state).toBe('draft')
+})

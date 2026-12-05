@@ -1,4 +1,5 @@
 import type { Plan, TaskState } from '../types'
+import { approvalWaitText } from './approval'
 import { hasUnfinished } from './plan'
 
 export type { Plan, TaskState }
@@ -18,7 +19,84 @@ export const BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'RemoteTrigger',
 ])
 
+// While a plan waits for the user's approval only these run (an allowlist, so a tool added later is
+// denied by default): the plan tool, read-only tools, questions, and the task mirrors (whose owner rules
+// still apply). Everything else is denied, MCP tools and subagents' calls included.
+export const APPROVAL_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  'Read',
+  'Grep',
+  'Glob',
+  'LS',
+  'NotebookRead',
+  'WebFetch',
+  'WebSearch',
+  'ToolSearch',
+  'AskUserQuestion',
+  'TodoWrite',
+  'TaskCreate',
+  'TaskUpdate',
+  'TaskList',
+  'TaskGet',
+  'ExitPlanMode',
+  'EnterPlanMode',
+])
+
+// Tools that write the file named by their path argument: refused when that path is inside the builder's folder.
+export const FILE_WRITER_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'NotebookEdit', 'MultiEdit'])
+
+// Tools that run a shell command: refused when the command names the builder's folder.
+export const SHELL_TOOLS: ReadonlySet<string> = new Set(['Bash', 'Monitor'])
+
+// The default builder folder as a shell command spells it (~/.claude/todo-list, $HOME/.claude/todo-list).
+// The mod's own source lives under .claude/skills/todo-list, which this does not match.
+export const BUILDER_DIR_MARKER = '.claude/todo-list'
+
+export const BUILDER_FILES_TEXT = "The workflow builder's files are written only by the builder and this mod."
+
+// Resolves "." and ".." segments of an absolute path and drops a trailing slash. Lowercased, because
+// the default macOS file system ignores case. A relative path is returned lowercased as given.
+export const normalizePath = (path: string): string => {
+  const lower = path.trim().toLowerCase()
+  if (!lower.startsWith('/')) return lower
+  const out: string[] = []
+  for (const part of lower.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') out.pop()
+    else out.push(part)
+  }
+
+  return `/${out.join('/')}`
+}
+
+// True when a call would write the builder's inbox, ack, snapshot or address files. `builderDir` is
+// the folder that holds them (the parent of the sessions folder), when known. File tools are judged
+// by their target path; shell tools by whether the command names that folder. This guards against
+// mistakes, not a determined process: a shell command can build the path at run time.
+export const touchesBuilderFiles = (
+  tool: string,
+  target: { filePath?: string; command?: string },
+  builderDir?: string,
+): boolean => {
+  const dir = builderDir !== undefined && builderDir !== '' ? normalizePath(builderDir) : undefined
+  if (FILE_WRITER_TOOLS.has(tool) && target.filePath !== undefined) {
+    const path = normalizePath(target.filePath)
+    if (dir !== undefined && (path === dir || path.startsWith(`${dir}/`))) return true
+
+    return path.includes(`/${BUILDER_DIR_MARKER}/`) || path.endsWith(`/${BUILDER_DIR_MARKER}`)
+  }
+  if (SHELL_TOOLS.has(tool) && target.command !== undefined) {
+    const command = target.command.toLowerCase()
+    if (dir !== undefined && command.includes(dir)) return true
+
+    return command.includes(BUILDER_DIR_MARKER)
+  }
+
+  return false
+}
+
 export const MAX_DENIES = 3
+
+export const APPROVAL_DENY_TEXT = approvalWaitText(true)
 
 export type GateInput = {
   tool: string
@@ -31,11 +109,19 @@ export type GateInput = {
   toolOffered: boolean
   planned: boolean
   denies: number
+  // True while approval is required and the plan is a draft. Absent counts as false.
+  approvalPending?: boolean
+  // What a writer call targets: the file path of a file tool, the command of a shell tool.
+  target?: { filePath?: string; command?: string }
+  // The folder holding the builder's files, when the session knows it.
+  builderDir?: string
+  // The wait text to give (it names the builder only when the web viewer is on).
+  approvalText?: string
 }
 
 export type GateDecision =
   | { kind: 'allow' }
-  | { kind: 'deny'; message: string }
+  | { kind: 'deny'; message: string; approval?: true; files?: true }
   | { kind: 'pause'; toast: string }
 
 export const PAUSE_TOAST = 'Plan enforcement paused for this turn'
@@ -43,6 +129,17 @@ export const PAUSE_TOAST = 'Plan enforcement paused for this turn'
 // Follows the gate algorithm in docs/plan-tree/plan.md. `planToolName` is the full registered
 // plan-tool name, used only in the deny text.
 export const decideGate = (input: GateInput): GateDecision => {
+  // The builder's files are never written by a tool call, approved or not, main loop or subagent.
+  if (input.target !== undefined && touchesBuilderFiles(input.tool, input.target, input.builderDir)) {
+    return { kind: 'deny', message: BUILDER_FILES_TEXT, files: true }
+  }
+  // The approval wait comes first and has no pause: only a guard failure, an unregistered or
+  // unoffered plan tool lets a call through, never a count of denies. It binds subagents too.
+  if (input.approvalPending === true && input.toolRegistered && input.toolOffered) {
+    if (input.isPlanTool || APPROVAL_ALLOWED_TOOLS.has(input.tool)) return { kind: 'allow' }
+
+    return { kind: 'deny', message: input.approvalText ?? APPROVAL_DENY_TEXT, approval: true }
+  }
   if (input.agentId !== undefined && input.agentId !== '') return { kind: 'allow' }
   if (!BLOCKED_TOOLS.has(input.tool) || input.isPlanTool) return { kind: 'allow' }
   if (!input.enforceConfig || !input.enforceSession || !input.toolRegistered || !input.toolOffered) {
