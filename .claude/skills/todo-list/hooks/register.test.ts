@@ -917,6 +917,32 @@ test('gate: Edit on a symlink that resolves into the builder folder is denied', 
   expect(String(viaDir.deny)).toContain("workflow builder's files")
 })
 
+test('gate: ".." after a symbolic link is applied to where the link lands, not to its spelling', { options: { approval: false } }, async ($, on) => {
+  // /work/sess links to /cfg/todo-list/sessions, so /work/sess/../viewer.json is /cfg/todo-list/viewer.json
+  // on disk, while the spelling reads /work/viewer.json.
+  on('fs.stat', async (_$, e) => {
+    if (e.path === '/') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/' } }
+    if (e.path === '/work') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' } }
+    if (e.path === '/work/sess') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: true, realPath: '/cfg/todo-list/sessions' } }
+    if (e.path === '/cfg/todo-list') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/cfg/todo-list' } }
+    throw new Error('ENOENT')
+  })
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async () => ({ value: { isPlaced: true as const } }))
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call(SET)
+  const out = await $.tool.call({ ...EDIT, file_path: '/work/sess/../viewer.json' })
+  expect(String(out.deny)).toContain("workflow builder's files")
+  // A ".." can climb out of a folder not made yet and back into the link.
+  expect(String((await $.tool.call({ ...EDIT, file_path: '/work/newdir/../sess/../viewer.json' })).deny)).toContain("workflow builder's files")
+  expect((await $.tool.call({ ...EDIT, file_path: '/work/app/../notes.md' })).result).toBe('edited')
+})
+
 test('gate: a throw in the gate path allows the call', async ($, on) => {
   const corrupt = { task: false, toast: false }
   await gateSetup($, on, corrupt)
