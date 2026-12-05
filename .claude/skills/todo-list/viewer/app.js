@@ -1672,6 +1672,12 @@ const chainUi = new Map()
 // Pan and zoom per session and chain.
 const chainViews = new Map()
 const chainTouched = new Set()
+// The newest /api/chains request per session: an older answer that arrives later is dropped.
+const chainSeq = new Map()
+const chainInFlight = new Set()
+// A redraw that arrives while a pointer is down on the chain waits for the gesture to end.
+let chainPointerDown = false
+let chainRedrawPending = false
 let chainShown = false
 let chainNow = null
 let chainDrawnKey = null
@@ -1711,13 +1717,21 @@ const parseChains = text => {
 
 // Non-200 or bad JSON means no chains; a network error keeps what the page has.
 const fetchChains = async id => {
+  const seq = (chainSeq.get(id) ?? 0) + 1
+  chainSeq.set(id, seq)
+  chainInFlight.add(id)
   let next = null
   try {
     const response = await fetch(`/api/chains/${encodeURIComponent(id)}`)
+    // A server error or a dropped connection keeps what is shown; the next poll tries again.
+    if (response.status >= 500) return
     if (response.ok) next = parseChains(await response.text())
   } catch {
     return
+  } finally {
+    if (chainSeq.get(id) === seq) chainInFlight.delete(id)
   }
+  if (chainSeq.get(id) !== seq) return
   if ((chainData.get(id)?.text ?? null) === (next?.text ?? null)) return
   if (next === null) chainData.delete(id)
   else chainData.set(id, next)
@@ -1932,6 +1946,7 @@ const attachChainInteraction = (node, key) => {
     node.setPointerCapture(event.pointerId)
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
     node.classList.add('dragging')
+    chainPointerDown = true
     if (pointers.size === 1) {
       const hit = event.target.closest('[data-todo]')
       gesture = { todoId: hit ? hit.dataset.todo : null, startX: event.clientX, startY: event.clientY, moved: false }
@@ -1967,7 +1982,12 @@ const attachChainInteraction = (node, key) => {
     const done = gesture
     gesture = null
     node.classList.remove('dragging')
+    chainPointerDown = false
     if (!cancelled && done !== null && !done.moved) selectTodo(done.todoId)
+    if (chainRedrawPending) {
+      chainRedrawPending = false
+      render()
+    }
   }
   node.addEventListener('pointerup', event => finish(event, false))
   node.addEventListener('pointercancel', event => finish(event, true))
@@ -1975,6 +1995,8 @@ const attachChainInteraction = (node, key) => {
 
 const drawChain = (view, chain, key) => {
   chainDrawnKey = key
+  chainPointerDown = false
+  chainRedrawPending = false
   chartEl.replaceChildren()
   chainViewportEl = null
   chainPatternEl = null
@@ -2175,7 +2197,10 @@ const renderChain = view => {
   const key = `${id}|${chain.slug}|${chainJson}`
   // The inspector first: it narrows the canvas, and the first fit must measure the final width.
   renderChainInspector()
-  if (key !== chainDrawnKey) drawChain(view, chain, key)
+  if (key === chainDrawnKey) return
+  // Rebuilding the canvas mid-gesture would drop the node under the pointer and end the pan.
+  if (chainPointerDown && chainViewKey === `${id}|${chain.slug}`) chainRedrawPending = true
+  else drawChain(view, chain, key)
 }
 
 document.addEventListener('keydown', event => {
@@ -2187,7 +2212,7 @@ document.addEventListener('keydown', event => {
 const pollChains = () => {
   if (document.visibilityState !== 'visible') return
   const id = selectedSession()?.sessionId
-  if (id !== undefined) void fetchChains(id)
+  if (id !== undefined && !chainInFlight.has(id)) void fetchChains(id)
 }
 setInterval(() => {
   if (chainShown) pollChains()
@@ -2447,6 +2472,15 @@ const setSessions = list => {
       views.delete(id)
       touched.delete(id)
     }
+  }
+  for (const id of [...chainData.keys(), ...chainUi.keys(), ...chainSeq.keys()]) {
+    if (sessions.some(session => session.sessionId === id)) continue
+    chainData.delete(id)
+    chainUi.delete(id)
+    chainSeq.delete(id)
+    chainInFlight.delete(id)
+    for (const key of [...chainViews.keys()]) if (key.startsWith(`${id}|`)) chainViews.delete(key)
+    for (const key of [...chainTouched]) if (key.startsWith(`${id}|`)) chainTouched.delete(key)
   }
   for (const session of sessions) reconcile(session.sessionId)
   render()
