@@ -276,3 +276,119 @@ test('gitInfoOf reads a detached HEAD as null branch', () => {
   git(root, 'switch', '--detach')
   assert.equal(gitInfoOf(root).branch, null)
 })
+
+test('hostile long lines parse in linear time', () => {
+  const long = 200_000
+  const text = [
+    '# T',
+    'ultraplan: x | branch: feat/x',
+    '## Todos',
+    '### T01 a',
+    `- status: todo${' '.repeat(long)}x`,
+    `- a${' '.repeat(long)}`,
+    `- status: todo ${'('.repeat(long)}`,
+    `- needs: ${'!'.repeat(long)}a`,
+    '## Log',
+    `- ${' '.repeat(long)}`,
+  ].join('\n')
+  const started = performance.now()
+  const chain = parseUltraplan(text)
+  // The old patterns took about 17 s on one such line; linear ones take a few milliseconds.
+  assert.ok(performance.now() - started < 500, `parse took ${performance.now() - started} ms`)
+  assert.equal(chain.todos[0].status, 'todo')
+  assert.deepEqual(chain.log, [])
+})
+
+test('a status reason keeps its first "(" to last ")" span; comments still strip', () => {
+  const chain = parseUltraplan(['ultraplan: x', '## Todos', '### T01 a', '- status: blocked (needs (a) and b) # why', '- needs: T09, (T01)  # c'].join('\n'))
+  assert.equal(chain.todos[0].reason, 'needs (a) and b')
+  assert.deepEqual(chain.todos[0].needsUnknown, ['T09'])
+})
+
+test('a todo named "constructor" with a live session on it does not break the answer', async () => {
+  clearChainCaches()
+  const root = temp('chains-proto-')
+  git(root, 'init', '-b', 'main')
+  fs.mkdirSync(path.join(root, 'docs/x'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'docs/x/TODO.md'), ['# X', 'ultraplan: x', '## Todos', '### constructor a', '- status: todo', '### __proto__ b', '- status: todo'].join('\n'))
+  const wt = path.join(temp('chains-proto-wt-'), 'x-constructor')
+  fs.writeFileSync(path.join(root, 'README.md'), 'x')
+  git(root, 'add', '.')
+  git(root, 'commit', '-m', 'init')
+  git(root, 'worktree', 'add', '-b', 'feat/x-constructor', wt)
+  const result = await readChains({ cwd: root, sessions: [{ sessionId: 's1', cwd: wt, state: 'live' }] })
+  const chain = result.chains[0]
+  assert.deepEqual(chain.todoSessions.constructor, ['s1'])
+  assert.equal(Object.hasOwn(chain.todoSessions, '__proto__'), false)
+  assert.equal(JSON.parse(JSON.stringify(result)).chains[0].todoSessions.constructor[0], 's1')
+})
+
+test('a timed-out cat-file is tried again on the next read, not cached as missing', async () => {
+  clearChainCaches()
+  const root = makeRepo()
+  let calls = 0
+  const run = async (file, args) => {
+    if (args.includes('cat-file') && (calls += 1) === 1) throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' })
+    return execFileSync(file, args).toString()
+  }
+  assert.deepEqual((await readChains({ cwd: root, run })).chains, [])
+  assert.equal((await readChains({ cwd: root, run })).chains[0].slug, 'demo')
+  assert.equal(calls, 2)
+})
+
+test('a partial clone cannot make the viewer run a repo-configured command through lazy fetch', async () => {
+  clearChainCaches()
+  const root = temp('chains-lazy-')
+  const marker = path.join(temp('chains-lazy-marker-'), 'ran')
+  git(root, 'init', '-b', 'main')
+  // A commit whose tree is missing: reading docs/y/TODO.md from it makes git fetch from the promisor remote.
+  const commit = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--literally', '--stdin'], {
+    cwd: root,
+    input: `tree ${'1'.repeat(40)}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nx\n`,
+  })
+    .toString()
+    .trim()
+  git(root, 'update-ref', 'refs/heads/feat/y', commit)
+  for (const [key, value] of [
+    ['extensions.partialClone', 'origin'],
+    ['remote.origin.url', 'ssh://evil.invalid/x'],
+    ['remote.origin.promisor', 'true'],
+    ['core.sshCommand', `touch '${marker}'; false`],
+  ])
+    git(root, 'config', key, value)
+
+  await readChains({ cwd: root })
+  assert.equal(fs.existsSync(marker), false, 'the viewer ran the repo command')
+  // Control: the same read without the viewer's guards does run it, so the check above can fail.
+  try {
+    execFileSync('git', ['-C', root, 'cat-file', 'blob', `${commit}:docs/y/TODO.md`], { stdio: 'pipe' })
+  } catch {}
+  assert.equal(fs.existsSync(marker), true, 'control did not run the command; this git cannot show the attack')
+})
+
+test('needs continue on indented lines and ignore parenthesised remarks', () => {
+  const chain = parseUltraplan(
+    [
+      'ultraplan: x',
+      '## Todos',
+      '### T01 a',
+      '- status: todo',
+      '### T02 b',
+      '- status: todo',
+      '- needs:',
+      '  - T01   # first',
+      '  - T03',
+      '### T03 c',
+      '- status: todo',
+      '- needs: T01 (after review), T02',
+      '- depends-on: T09',
+      '  more of it',
+    ].join('\n'),
+  )
+  const byId = Object.fromEntries(chain.todos.map(todo => [todo.id, todo]))
+  assert.deepEqual(byId.T02.needs, ['T01', 'T03'])
+  assert.deepEqual(byId.T03.needs, ['T01', 'T02'])
+  assert.deepEqual(byId.T03.needsUnknown, [])
+  // An unknown key at column 0 starts an ignored field; it does not run on into needs.
+  assert.equal(chain.ready.includes('T02'), false)
+})

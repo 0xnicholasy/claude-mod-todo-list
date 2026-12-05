@@ -25,17 +25,28 @@ const MAX_REFS_CACHE = 20
 const clip = (value, max) => String(value ?? '').replaceAll('\0', '').slice(0, max)
 const KEYS = ['status', 'needs', 'size', 'scope', 'files', 'done when', 'verify']
 const STATUS_WORD = /^(todo|in_progress|in progress|done|blocked|skipped)\b/i
-const FIELD_LINE = /^-\s+([A-Za-z][A-Za-z ]*?)\s*:\s?(.*)$/
+// TODO.md comes from branches anyone with push access writes. Every pattern below runs in linear time
+// on one long line (no two adjacent quantifiers that can match the same characters), and lines are
+// cut to MAX_LINE first, so a crafted file cannot stall the viewer's event loop.
+const MAX_LINE = 4000
+const FIELD_LINE = /^-\s+([A-Za-z][\w -]{0,40}?)\s*:\s?(.*)$/
 // A template comment is whitespace, '#', whitespace. "(#412)" has no space after '#', so it survives.
-const stripComment = text => text.replace(/\s+#\s.*$/, '').trim()
+const stripComment = text => {
+  const at = text.search(/\s#\s/)
+
+  return (at === -1 ? text : text.slice(0, at)).trim()
+}
 
 const parseStatus = raw => {
   const text = raw.trim()
   const word = STATUS_WORD.exec(text)
   if (word === null) return { status: 'unknown', pr: null, date: null, reason: null }
   const status = word[1].toLowerCase().replace(' ', '_')
-  const paren = /\((.*)\)/s.exec(text.slice(word[0].length)) ?? /\((.*)$/s.exec(text.slice(word[0].length))
-  const inner = paren === null ? '' : paren[1]
+  // From the first '(' to the last ')' after it, or to the end when it is never closed.
+  const rest = text.slice(word[0].length)
+  const open = rest.indexOf('(')
+  const close = rest.lastIndexOf(')')
+  const inner = open === -1 ? '' : rest.slice(open + 1, close > open ? close : rest.length)
   const pr = /#(\d+)/.exec(inner)
   const date = /\d{4}-\d{2}-\d{2}/.exec(inner)
 
@@ -48,13 +59,14 @@ const parseStatus = raw => {
 }
 
 const resolveNeeds = (raw, selfId, ids) => {
-  const text = raw.trim()
+  // "T01 (after review), T02": a parenthesised remark names no todo.
+  const text = raw.replace(/\([^()]*\)/g, ' ').split('(')[0].trim()
   const out = { needs: [], needsAll: false, needsUnknown: [] }
   if (/^(none|-|)$/i.test(text)) return out
   if (/^(every other|all)\b/i.test(text)) return { ...out, needsAll: true, needs: ids.filter(id => id !== selfId) }
   const byLower = new Map(ids.map(id => [id.toLowerCase(), id]))
   for (const token of text.split(/[,\s]+/)) {
-    const word = token.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '')
+    const word = /[A-Za-z0-9](?:.*[A-Za-z0-9])?/s.exec(token)?.[0] ?? ''
     if (word === '') continue
     const id = byLower.get(word.toLowerCase())
     if (id === undefined) {
@@ -68,7 +80,9 @@ const resolveNeeds = (raw, selfId, ids) => {
 // Pure: text of a TODO.md -> the chain without source, updatedAt, sessionTodo and todoSessions. Null when
 // there is no `ultraplan:` header line (the file is some other doc).
 export const parseUltraplan = text => {
-  const lines = String(text ?? '').split(/\r?\n/)
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map(line => (line.length > MAX_LINE ? line.slice(0, MAX_LINE) : line))
   let title = ''
   let header = null
   let statusText = ''
@@ -95,7 +109,7 @@ export const parseUltraplan = text => {
     }
     if (section === '') {
       if (header === null && /^ultraplan:/i.test(line)) {
-        header = {}
+        header = Object.create(null)
         for (const part of line.split('|')) {
           const at = part.indexOf(':')
           if (at !== -1) header[part.slice(0, at).trim().toLowerCase()] = part.slice(at + 1).trim()
@@ -105,10 +119,10 @@ export const parseUltraplan = text => {
     }
     if (section === 'goal') goal.push(line)
     else if (section === 'decisions' || section === 'backlog' || section === 'log') {
-      const item = /^\s*-\s+(.*\S)\s*$/.exec(line)
+      const item = /^\s*-\s(.*)$/.exec(line)?.[1].trim() ?? ''
       const list = section === 'decisions' ? decisions : section === 'backlog' ? backlog : log
       const max = section === 'decisions' ? MAX_DECISIONS : section === 'backlog' ? MAX_BACKLOG : MAX_LOG
-      if (item !== null && list.length < max) list.push(clip(item[1], 400))
+      if (item !== '' && list.length < max) list.push(clip(item, 400))
     } else if (section === 'todos') {
       const head = /^###\s+(\S+)\s*(.*)$/.exec(line)
       if (head !== null) {
@@ -144,7 +158,8 @@ export const parseUltraplan = text => {
       title: item.title,
       ...parseStatus(statusRaw),
       statusText: clip(statusRaw, 200),
-      ...resolveNeeds((f.needs ?? ['none'])[0], item.id, ids),
+      // A needs list can continue on indented lines ("- needs:" then "  - T01" bullets).
+      ...resolveNeeds((f.needs ?? ['none']).map(stripComment).join(' '), item.id, ids),
       size: clip(((f.size ?? [''])[0].split(/\s+/)[0] ?? '').toUpperCase(), 8),
       scope: join('scope'),
       files: join('files'),
@@ -248,8 +263,22 @@ const defaultRun = (file, args) =>
   new Promise((resolve, reject) => {
     execFile(
       file,
-      args,
-      { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } },
+      ['-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', ...args],
+      {
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: GIT_MAX_BUFFER,
+        // The repo is untrusted: a partial clone's config can make cat-file lazily fetch a missing object
+        // through a repo-configured core.sshCommand. Refuse every transport and keep git from spawning
+        // anything else it does not need.
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_NO_LAZY_FETCH: '1',
+          GIT_PAGER: 'cat',
+          GIT_ALLOW_PROTOCOL: '',
+        },
+      },
       (error, stdout) => (error ? reject(error) : resolve(String(stdout))),
     )
   })
@@ -354,19 +383,23 @@ const gitChains = async (info, skip, run, maxBytes) => {
     const candidates = bySlug.get(slug).sort((a, b) => Number(b.remote) - Number(a.remote))
     for (const ref of candidates) {
       const key = `${ref.oid}:docs/${slug}/TODO.md`
-      let text = blobCache.get(key)
-      if (text === undefined) {
+      // The cache holds the parsed chain (null: no plan at that path), never the raw text: the key names
+      // an immutable blob, so the parse is done once, and the cache stays small.
+      let chain = blobCache.get(key)
+      if (chain === undefined) {
         if (spawns >= MAX_CAT_FILE) break
         spawns += 1
+        let text = null
+        let lasting = true
         try {
           text = await run('git', ['-C', info.root, 'cat-file', 'blob', key])
-        } catch {
-          text = null
+        } catch (error) {
+          // A missing path is a lasting answer; a timeout or a killed git is not, so it is tried again.
+          lasting = !(error?.killed || error?.signal)
         }
-        remember(blobCache, key, text, MAX_BLOB_CACHE)
+        chain = text === null || text.length > maxBytes ? null : parseUltraplan(text)
+        if (lasting) remember(blobCache, key, chain, MAX_BLOB_CACHE)
       }
-      if (text === null || text.length > maxBytes) continue
-      const chain = parseUltraplan(text)
       if (chain === null) continue
       found.push({ ...chain, slug, source: { kind: 'git', label: ref.label }, updatedAt: ref.time })
       break
@@ -404,11 +437,14 @@ export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxByte
   }
   for (const chain of chains) {
     chain.sessionTodo = todoOfBranch(chain, info.branch, rootName)
-    chain.todoSessions = {}
+    // Todo ids come from the file, so they are grouped in a Map: a plain object would answer
+    // "constructor" from its prototype. fromEntries makes own properties only.
+    const byTodo = new Map()
     for (const entry of live) {
       const id = todoOfBranch(chain, entry.branch, entry.rootName)
-      if (id !== null) (chain.todoSessions[id] ??= []).push(entry.id)
+      if (id !== null) byTodo.set(id, [...(byTodo.get(id) ?? []), entry.id])
     }
+    chain.todoSessions = Object.fromEntries(byTodo)
   }
 
   return { repo: info.root, branch: info.branch, chains }
