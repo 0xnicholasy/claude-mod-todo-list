@@ -277,24 +277,26 @@ test('gitInfoOf reads a detached HEAD as null branch', () => {
   assert.equal(gitInfoOf(root).branch, null)
 })
 
-test('hostile long lines parse in linear time', () => {
-  const long = 200_000
-  const text = [
-    '# T',
-    'ultraplan: x | branch: feat/x',
-    '## Todos',
-    '### T01 a',
-    `- status: todo${' '.repeat(long)}x`,
-    `- a${' '.repeat(long)}`,
-    `- status: todo ${'('.repeat(long)}`,
-    `- needs: ${'!'.repeat(long)}a`,
-    '## Log',
-    `- ${' '.repeat(long)}`,
-  ].join('\n')
-  const started = performance.now()
-  const chain = parseUltraplan(text)
-  // The old patterns took about 17 s on one such line; linear ones take a few milliseconds.
-  assert.ok(performance.now() - started < 500, `parse took ${performance.now() - started} ms`)
+test('hostile lines parse in linear time, at the full file size the viewer accepts', () => {
+  // Lines are cut to 4000 characters, so the worst case is a 512 KB file of 4000-character lines.
+  // The old patterns took about 1.8 s on such a file (field and log shapes); linear ones take ms.
+  const L = 4000
+  const fill = line => Array.from({ length: Math.floor((512 * 1024) / (L + 1)) }, () => line)
+  const files = [
+    ['ultraplan: x', '## Todos', '### T01 a', ...fill(`- status: todo${' '.repeat(L - 15)}x`)],
+    ['ultraplan: x', '## Todos', '### T01 a', ...fill(`- a${' '.repeat(L - 3)}`)],
+    ['ultraplan: x', '## Todos', '### T01 a', ...fill(`- status: todo ${'('.repeat(L - 15)}`)],
+    ['ultraplan: x', '## Todos', '### T01 a', ...fill(`- needs: ${'!'.repeat(L - 10)}a`)],
+    ['ultraplan: x', '## Log', ...fill(`- ${' '.repeat(L - 2)}`)],
+  ]
+  for (const lines of files) {
+    const started = performance.now()
+    parseUltraplan(lines.join('\n'))
+    const took = performance.now() - started
+    assert.ok(took < 400, `${lines.at(-1).slice(0, 12)}...: ${took.toFixed(0)} ms`)
+  }
+  // One line far over the cap still parses and keeps its meaning.
+  const chain = parseUltraplan(['ultraplan: x', '## Todos', '### T01 a', `- status: todo${' '.repeat(200_000)}x`, '## Log', `- ${' '.repeat(200_000)}`].join('\n'))
   assert.equal(chain.todos[0].status, 'todo')
   assert.deepEqual(chain.log, [])
 })
