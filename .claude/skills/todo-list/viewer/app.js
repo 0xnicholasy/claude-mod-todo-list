@@ -1,6 +1,16 @@
 // The viewer page and workflow builder. Every node is built with createElement(NS) and textContent:
 // plan text is written by a model or typed by the person and is never put into the page as markup.
-import { CHAIN_PAD, layoutChain } from '/chain-layout.mjs'
+// The chain layout loads on its own: a viewer server older than the Chain view answers 404 for this
+// file, and a static import would stop the whole page. Until it loads, the Chain control stays hidden.
+let chainLayout = null
+let CHAIN_PAD = 0
+import('/chain-layout.mjs')
+  .then(module => {
+    chainLayout = module
+    CHAIN_PAD = module.CHAIN_PAD
+    render()
+  })
+  .catch(() => {})
 import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate } from '/layout.mjs'
 import {
   addAfterOp,
@@ -1710,7 +1720,7 @@ const chainUiOf = id => {
   return chainUi.get(id)
 }
 
-const chainActive = id => (chainData.get(id)?.chains.length ?? 0) > 0 && chainUiOf(id).mode === 'chain'
+const chainActive = id => chainLayout !== null && (chainData.get(id)?.chains.length ?? 0) > 0 && chainUiOf(id).mode === 'chain'
 
 const listOf = value => (Array.isArray(value) ? value : [])
 
@@ -1795,7 +1805,7 @@ const buildModeControl = refs => {
 const syncHeadMode = view => {
   const refs = headRefs
   if (refs === null || refs.mode === undefined) return
-  const has = (chainData.get(view.sessionId)?.chains.length ?? 0) > 0
+  const has = chainLayout !== null && (chainData.get(view.sessionId)?.chains.length ?? 0) > 0
   const on = chainActive(view.sessionId)
   refs.mode.hidden = !has
   for (const choice of refs.mode.children) choice.setAttribute('aria-checked', String(choice.dataset.mode === (on ? 'chain' : 'plan')))
@@ -2020,9 +2030,17 @@ const drawChain = (view, chain, key) => {
 
     return
   }
-  const layout = layoutChain(chain.todos, measure)
+  const layout = chainLayout.layoutChain(chain.todos, measure)
   chainLayoutNow = layout
-  const focusId = chain.sessionTodo ?? listOf(chain.current)[0] ?? listOf(chain.ready)[0] ?? null
+  // The first view centres on the work: this session's todo, the running or ready one, the first
+  // unfinished one, else the last todo (a finished chain opens on how it landed).
+  const focusId =
+    chain.sessionTodo ??
+    listOf(chain.current)[0] ??
+    listOf(chain.ready)[0] ??
+    chain.todos.find(todo => todo.status !== 'done' && todo.status !== 'skipped')?.id ??
+    chain.todos.at(-1)?.id ??
+    null
   chainFocusBox = layout.boxes.find(box => box.id === focusId) ?? null
   const doneIds = new Set(chain.todos.filter(todo => todo.status === 'done' || todo.status === 'skipped').map(todo => todo.id))
   const byId = new Map(chain.todos.map(todo => [todo.id, todo]))
