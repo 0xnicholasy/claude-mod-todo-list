@@ -8,17 +8,18 @@
   <a href="#installation">Install</a> · <a href="#usage">Usage</a> · <a href="#configuration">Configuration</a> · <a href="#how-it-works-hooks">How it works</a>
 </div>
 
-Todo List is a Claude Code plugin that shows Claude's task plan as a tree in a pane and the status line, with live activity. Claude writes the plan through a plugin tool, `mcp__todo-list__plan`, and state-changing tools wait until a plan exists.
+Todo List is a Claude Code plugin that shows Claude's task plan as a live flowchart in a local web viewer, as a tree in a pane, and in the status line, with live activity. Claude writes the plan through a plugin tool, `mcp__todo-list__plan`, and state-changing tools wait until a plan exists.
 
 ![Todo List pane showing a plan tree with completed, running and blocked steps](docs/pane.png)
 
 ## Features
 
 - Plan tree tool. Claude writes a tree (up to 3 levels, 60 nodes) through `mcp__todo-list__plan`. Steps that do not conflict can be grouped as parallel.
-- Pane and status line. Both draw the tree with per-node status and a progress bar.
+- Web viewer. `/todo web` opens a local page with every session's plan as a flowchart: groups, parallel branches with fork and join bars, and live status. It updates as the plan changes.
+- Pane and status line. Both draw the tree with per-node status and a progress bar. The pane opens when you run `/todo`.
 - Live activity. The current activity (running a tool, waiting for permission, compacting, subagents running) comes from session events, not from Claude's own report.
 - Plan-first enforcement. Edit, Write, Bash and other state-changing tools are denied until a plan exists. Enforcement fails open and can be turned off.
-- `/todo` command. Reopen the pane, clear the plan, switch enforcement, and set the accent color (Claude orange by default, saved across sessions).
+- `/todo` command. Open the pane or the web viewer, clear the plan, switch enforcement, and set the accent color (Claude orange by default, saved across sessions).
 
 ## Installation
 
@@ -57,12 +58,36 @@ Claude creates the plan on its own: the plugin adds one instruction to the syste
 | Command | Effect |
 |---|---|
 | `/todo` | Open the pane (reopens it at the height the plan needs). |
+| `/todo web` | Start the web viewer if it is not running and open it in your browser. |
+| `/todo approve` | Approve the plan as it is now, so Claude starts. |
+| `/todo approval on\|off` | Turn the approval wait on or off for this session. |
 | `/todo clear` | Empty the plan. |
 | `/todo off` | Turn plan enforcement off for this session. |
 | `/todo on` | Turn plan enforcement back on. |
 | `/todo color <name\|#hex\|reset>` | Set the accent color, saved for every session. `reset` returns to the `accentColor` option. |
 
-The pane opens at session start on an interactive terminal 110 columns or wider. On a narrower terminal the host holds an unasked pane undrawn, so it opens on your first prompt instead (once per session, so a pane you close stays closed). The status line shows a short form, for example `Plan 3/7 · Escaping quotes and commas · Running Bash`.
+The pane opens only when you run `/todo`. Turn on the `autoOpenPane` option to have it open at session start on an interactive terminal 110 columns or wider; on a narrower terminal the host holds an unasked pane undrawn, so it opens on your first prompt instead (once per session, so a pane you close stays closed). The status line shows a short form, for example `Plan 3/7 · Escaping quotes and commas · Running Bash`.
+
+### Web viewer
+
+`/todo web` starts a small local server (`viewer/server.mjs`, plain Node, no dependencies) and opens it in your default browser. The page lists every Claude Code session that has the mod, live ones first, and draws the selected session's plan as a flowchart. Drag to pan, scroll or pinch to zoom, and use Fit to reset the view. Each session has its own colour, shown as a stripe in the list and as the frame around its flowchart. The list and the header name each session by its title (the name Claude Code gives the session, else the project folder) and its short id; in the header, click the id to copy `claude --resume <id>`, or the link icon to copy a link to that session in the viewer. Ended sessions have a remove button, and Clear on the Ended heading removes all of them after a confirm; this deletes their snapshot, inbox and ack files. Live and inactive sessions cannot be removed. Steps show their status: completed (check mark), running (accent border and the active form), pending, blocked (red border and note) and skipped (struck through).
+
+- Snapshots. Each session writes its plan to `<CLAUDE_CONFIG_DIR>/todo-list/sessions/<session id>.json` (`~/.claude/todo-list/sessions` by default) whenever the plan or activity changes, and marks the file ended when the session ends. A session that never wrote an ended record (a crash, a closed terminal, a headless run) is shown as Inactive after 6 hours without an update. The viewer hides any session not updated for a day and deletes its file after a week.
+- Privacy. Snapshots hold plan titles, notes, the working directory and the current tool name, and stay on your machine. The server listens on `127.0.0.1` only (port 47390, or a free port if that one is taken, for example when another user's viewer holds it) and refuses requests with another `Host` header. Plan data needs a login: the server keeps a master secret in `viewer.json` (mode 0600, in a 0700 folder) that never appears in a command line or the terminal. `/todo web` asks the running server for a one-time login code and opens `http://127.0.0.1:<port>/?c=<code>`; the code works once and expires after 120 seconds, and the page sets an `HttpOnly`, `SameSite=Strict` session cookie and redirects; `/api/sessions` and `/events` answer 401 without it. Other local users, and web pages in your browser, cannot read your plans. The server serves a fixed set of files, sends a strict Content-Security-Policy, and reuses a running server only when it serves the same folder and the same plugin version; an older one is stopped and replaced. It exits after 30 minutes with no open page and no live session. Set the `webViewer` option to `false` to write no snapshots.
+- Requirements. Node.js 18 or newer on `PATH` (Bun works as a fallback). Without it the plugin, pane and status line still work; only `/todo web` reports the problem.
+
+### Workflow builder
+
+The web viewer is also a builder: you review and edit the plan Claude drafts, then approve it. Claude does not start until you do.
+
+- Approval flow. When Claude writes or reworks a plan (adds, removes or moves steps, or changes a title, how, done-when, owner or parallel flag) the plan becomes a draft. While it is a draft, only an allowlist runs: the plan tool, Read, Grep, Glob, LS, NotebookRead, WebFetch, WebSearch, ToolSearch, AskUserQuestion, the task mirrors (TodoWrite, TaskCreate, TaskUpdate, TaskList, TaskGet) and ExitPlanMode and EnterPlanMode. Everything else is denied, including every other MCP tool and any call made by a subagent, and Claude is told to summarize the plan and ask you to review it (naming the builder and `/todo approve`, or only `/todo approve` when `webViewer` is off). The builder opens in your browser the first time per session (`openBuilder`), with a one-line notice. Press "Approve and start" in the page, or type `/todo approve` in the terminal. Claude then starts: at once with a prompt if the session is idle, or as a note it reads before its next step if it is mid-turn. Status, note and activeForm changes by Claude never put the plan back to draft, and your own edits never change the approval state. Once the plan is approved, Claude adding new steps does not void the approval: the new steps are marked "Added by Claude after approval" until you approve again, while changing the title, how, done-when, owner or parallel flag of, removing or moving a step that existed at approval, or replacing the plan, puts it back to draft. You can approve the revision you looked at even after your own edits; if Claude changed the plan since, it is refused ("The plan changed since you looked; review it again.").
+- Owners. Each step has an owner: Claude (default), you, or both. Claude cannot mark a step you own as done, change its owner back, or remove it; you do it in the builder. When Claude's task list tries to change the status of a step you own, the change is not applied and Claude is told. If you add a sub-step under a step Claude already has work in, that step's own work moves into a new first sub-step, so the group's status (which comes from its sub-steps) never hides it; Claude is told. Claude cannot replace (`set`) a plan you have edited or that holds a step you own; it uses add, update, remove or move. Give steps only you can do (decisions, credentials, purchases, manual checks, reviews) to yourself.
+- Canvas editing. Every step is a rectangle you edit on the canvas. Double-click a step (or press F2, or start typing with one selected) to edit its title in place; Enter or clicking away saves, Escape cancels. Double-click empty canvas to add a step where you clicked. A selected step gets a bar with its status, owner, add after, add sub-step and delete. Shift-click or Shift-drag selects several steps; the bar then sets their status or deletes them in one change. Cmd/Ctrl+D duplicates the selection, Cmd/Ctrl+C and Cmd/Ctrl+V copy and paste it, Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z undo and redo. Drag a step to move it in the tree, Enter adds a step after, Tab and Shift+Tab nest and un-nest.
+- Editing. In the page you can add, remove, move and nest steps, edit what (title), how, done when, owner, status and note, and message Claude. Each saved batch is applied by the mod as one unit: if any change is invalid, none of it applies. Steps keep their ids when moved. A step holds at most 2000 characters of how and 400 of done-when, the tree is at most 3 levels deep and 60 steps.
+- Exemptions. Approval is not required in non-interactive runs (headless, `-p`, unattended), which count as approved, when the `approval` option is `false`, or after `/todo approval off`. The wait also lets calls through if the plan tool is not available.
+- What is sent to Claude. The plan with each step's id, status, owner and title, plus how and done-when for the running steps and the first pending one (`op show` with an id returns any step in full). When you edit mid-run, a short note lists what you added, changed, removed or moved, followed by the current plan. Your messages and approval are sent as the text you wrote and the plan. Nothing else leaves the plan.
+- Security. Approval and ownership guard against mistakes, not against a compromised or prompt-injected Claude that has shell access: anything running as your user can write the inbox file or read `viewer.json`. As defense in depth, Write, Edit, NotebookEdit and MultiEdit calls whose target path is inside the builder folder (`~/.claude/todo-list`, or `todo-list` under `CLAUDE_CONFIG_DIR`), and Bash and Monitor commands that name that folder, are denied (main loop and subagents). Files elsewhere that share these names, and text that only mentions them, are not affected. A command that builds the path at run time is not caught. The sessions folder is created mode 0700, and edits older than 24 hours are ignored.
+- Files. The page writes edits to `<session>.inbox.jsonl` next to the snapshot; the mod applies them (checked every second while the viewer is on) and answers in `<session>.ack.json`. Both stay in the snapshot folder on your machine.
 
 ### Pane
 
@@ -154,6 +179,10 @@ Options are set at install (`--config`), in settings, or per run:
 | Option | Type | Default | Effect |
 |---|---|---|---|
 | `enforce` | boolean | `true` | Block state-changing tools until a plan exists. |
+| `webViewer` | boolean | `true` | Write each session's plan to `~/.claude/todo-list` so the `/todo web` viewer can show it. |
+| `approval` | boolean | `true` | Claude waits for you to approve its plan in the workflow builder before it changes anything. |
+| `openBuilder` | boolean | `true` | Open the workflow builder in your browser when a plan needs your approval. |
+| `autoOpenPane` | boolean | `false` | Open the plan pane in the terminal at session start. |
 | `accentColor` | string | `claude` | Theme key or color for the current step, running steps and progress bar, for example `claude`, `magenta`, `#c084fc`. An invalid value falls back to Claude orange. |
 
 ```
@@ -172,7 +201,7 @@ The plugin registers 21 hooks in `.claude/skills/todo-list/hooks/register.tsx`. 
 
 | Hook | What it does | What it decides, and when | What it changes |
 |---|---|---|---|
-| `session.start` | Loads the saved accent color, registers the plan tool and the `/todo` command, and on an interactive terminal arms the first-prompt pane open and opens the pane. | Nothing. | Registers the plan tool and `/todo`; opens the pane; invalidates the cached `tool.describe` answer. |
+| `session.start` | Loads the saved accent color, registers the plan tool and the `/todo` command, writes the first session snapshot, and when `autoOpenPane` is on and the terminal is interactive, arms the first-prompt pane open and opens the pane. | Nothing. | Registers the plan tool and `/todo`; opens the pane; invalidates the cached `tool.describe` answer. |
 | `command.run` (`todo`) | Runs `/todo` and its subcommands. | Which subcommand to run, from the typed arguments. | Opens or resizes the pane, clears the plan, flips the session enforcement switch, writes or deletes the saved accent color. |
 | `tool.describe` | For the plan tool only, marks it as not deferred so the model sees it on the first turn. | Nothing; other tools pass through. | Sets `isDeferred: false` on the plan tool's description. |
 | `classic.PermissionRequest` | Records "waiting for permission" for the tool. | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
@@ -201,9 +230,9 @@ Observe-only hooks: `classic.PermissionRequest`, `classic.PermissionDenied`, `cl
 ## Data and privacy
 
 - The plugin makes no network calls.
-- The only persisted data is the accent color, stored under one plugin store key (`accentColor`) when you run `/todo color`. `/todo color reset` deletes it.
-- The plan, activity and enforcement switch live in session state and are not written to disk by the plugin. `/clear` resets them.
-- The plugin reads no credentials, tokens or environment variables, and does not read or write files or run processes.
+- Persisted data: the accent color, stored under one plugin store key (`accentColor`) when you run `/todo color` (`/todo color reset` deletes it), and the web viewer snapshots described above (one JSON file per session, plus `viewer.json` while the viewer runs). The `webViewer` option turns snapshots off.
+- The plan, activity and enforcement switch live in session state. `/clear` resets them.
+- The plugin reads no credentials or tokens. It reads `CLAUDE_CONFIG_DIR` and `HOME` to find the snapshot folder, and runs `node` (or `bun`) for the viewer and `open` or `xdg-open` for the browser, only when you run `/todo web`.
 - The plan tool is registered locally through `$.tool.register` and appears as an MCP tool named `mcp__todo-list__plan`. It is answered by the plugin's own hook, not by a separate server.
 
 The plugin sends the current plan to the model at the start of each turn as a user-role row, and the plan tool's name and the planning instruction as part of the system prompt. That is how Claude sees the plan.
@@ -212,6 +241,7 @@ The plugin sends the current plan to the model at the start of each turn as a us
 
 - Claude Code 2.1.289, the version the API types were taken from.
 - The terminal surface. The pane and toast need it.
+- Node.js 18 or newer for the web viewer.
 
 ## Development
 
@@ -220,7 +250,7 @@ npm install
 npm run check
 ```
 
-`npm run check` runs `validate` (`claude plugin validate`), `typecheck` (`tsc -p tsconfig.json`) and `test` (`claude plugin test`). Validate and test need the `claude` CLI and run locally only; CI runs typecheck.
+`npm run check` runs `validate` (`claude plugin validate`), `typecheck` (`tsc -p tsconfig.json`), `test` (`claude plugin test`) and `test:viewer` (`node --test` on the viewer's `*.test.mjs`). Validate and test need the `claude` CLI and run locally only; CI runs typecheck.
 
 - Mod path: `.claude/skills/todo-list/` (manifest `.claude-plugin/plugin.json`, hooks in `hooks/`, state contract in `types/index.d.ts`). The marketplace manifest is `.claude-plugin/marketplace.json`. Bump the version in `plugin.json` for releases.
 - Hot reload: saving a file in the mod reloads the module in a running session. The plan survives because state lives in `$.state` atoms and not in module variables.
