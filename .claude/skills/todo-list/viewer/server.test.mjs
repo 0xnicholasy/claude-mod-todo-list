@@ -655,3 +655,51 @@ test('the sessions helper module is served', async () => {
   assert.equal(got.status, 200)
   assert.match(got.body, /sessionColor/)
 })
+
+const chainRepo = () => {
+  const repo = fs.realpathSync(temp('todo-viewer-repo-'))
+  fs.mkdirSync(path.join(repo, '.git'))
+  fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/feat/demo-t01\n')
+  fs.mkdirSync(path.join(repo, 'docs', 'demo'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo, 'docs', 'demo', 'TODO.md'),
+    '# Demo\n\nultraplan: demo | branch: feat/demo | base: main\nStatus: ACTIVE\n\n## Todos\n\n### T01 One\n- status: in_progress (#5)\n- needs: none\n\n### T02 Two\n- status: todo\n- needs: T01\n',
+  )
+
+  return repo
+}
+
+test('GET /api/chains/<id>: 401 without cookie, 400 bad id, 404 unknown session, 405 for POST', async () => {
+  assert.equal((await request(running.port, '/api/chains/a')).status, 401)
+  assert.equal((await request(running.port, '/api/chains/bad%20id', { cookie: COOKIE })).status, 400)
+  assert.equal((await request(running.port, '/api/chains/%E0%A4%A', { cookie: COOKIE })).status, 400)
+  const missing = await request(running.port, '/api/chains/nope', { cookie: COOKIE })
+  assert.equal(missing.status, 404)
+  assert.deepEqual(JSON.parse(missing.body), { error: 'Unknown session' })
+  const post = await request(running.port, '/api/chains/a', { method: 'POST', cookie: COOKIE })
+  assert.equal(post.status, 405)
+  assert.equal(post.headers.allow, 'GET, HEAD')
+})
+
+test('GET /api/chains/<id> returns the chain of the session repo, and an empty answer without a repo', async () => {
+  const repo = chainRepo()
+  fs.writeFileSync(path.join(dir, 'chain1.json'), JSON.stringify(record('chain1', { cwd: repo })))
+  fs.writeFileSync(path.join(dir, 'chain2.json'), JSON.stringify(record('chain2', { cwd: '/nonexistent/dir' })))
+  const got = await request(running.port, '/api/chains/chain1', { cookie: COOKIE })
+  assert.equal(got.status, 200)
+  assert.match(got.headers['content-type'], /application\/json/)
+  const body = JSON.parse(got.body)
+  assert.equal(body.repo, repo)
+  assert.equal(body.branch, 'feat/demo-t01')
+  assert.equal(body.chains.length, 1)
+  const [chain] = body.chains
+  assert.equal(chain.slug, 'demo')
+  assert.deepEqual(chain.current, ['T01'])
+  assert.deepEqual(chain.ready, [])
+  assert.equal(chain.sessionTodo, 'T01')
+  assert.deepEqual(chain.todoSessions, { T01: ['chain1'] })
+  assert.equal((await request(running.port, '/api/chains/chain1', { cookie: COOKIE, method: 'HEAD' })).status, 200)
+  const empty = await request(running.port, '/api/chains/chain2', { cookie: COOKIE })
+  assert.deepEqual(JSON.parse(empty.body), { repo: null, branch: null, chains: [] })
+  fs.rmSync(repo, { recursive: true, force: true })
+})
