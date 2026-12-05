@@ -18,8 +18,11 @@ import {
   PROTOCOL,
   readAck,
   readInfo,
+  readEndedSnapshot,
   readSessions,
+  removeEndedSession,
   sanitizeSnapshot,
+  SECURITY_HEADERS,
   startServer,
   urlOf,
   VERSION,
@@ -702,4 +705,66 @@ test('GET /api/chains/<id> returns the chain of the session repo, and an empty a
   const empty = await request(running.port, '/api/chains/chain2', { cookie: COOKIE })
   assert.deepEqual(JSON.parse(empty.body), { repo: null, branch: null, chains: [] })
   fs.rmSync(repo, { recursive: true, force: true })
+})
+
+test('the locked page uses no inline style, links /locked.css, and the stylesheet needs no cookie', async () => {
+  const locked = await request(running.port, '/')
+  assert.equal(locked.status, 401)
+  assert.ok(!/style\s*=/i.test(locked.body), 'no style attribute')
+  assert.match(locked.body, /<link rel="stylesheet" href="\/locked\.css">/)
+  assert.equal(locked.headers['content-security-policy'], SECURITY_HEADERS['Content-Security-Policy'])
+  const css = await request(running.port, '/locked.css')
+  assert.equal(css.status, 200)
+  assert.match(css.headers['content-type'], /^text\/css/)
+  assert.match(css.body, /prefers-color-scheme|color-scheme/)
+  assert.equal(css.headers['content-security-policy'], SECURITY_HEADERS['Content-Security-Policy'])
+  assert.match(SECURITY_HEADERS['Content-Security-Policy'], /default-src 'self'; style-src 'self'; script-src 'self'/)
+})
+
+test('removeEndedSession keeps every file when the session was resumed before the final read', () => {
+  writeSession('rc1', { ended: true, canEdit: false })
+  // The reader the caller used saw ended:true; by the final read the mod has rewritten ended:false.
+  const resumed = (d, id) => {
+    fs.writeFileSync(filesOf(id)[0], JSON.stringify(record2(id)))
+
+    return readEndedSnapshot(d, id)
+  }
+  assert.equal(removeEndedSession(dir, 'rc1', resumed), false)
+  for (const file of filesOf('rc1')) assert.equal(fs.existsSync(file), true, file)
+  fs.writeFileSync(filesOf('rc1')[0], JSON.stringify(record2('rc1', { ended: true, canEdit: false })))
+  assert.equal(removeEndedSession(dir, 'rc1'), true)
+  for (const file of filesOf('rc1')) assert.equal(fs.existsSync(file), false, file)
+})
+
+test('remove and clear-ended survive a resume between the check and the unlink', async () => {
+  const seam = await startServer({
+    dir,
+    port: 0,
+    master: MASTER,
+    csrf: CSRF,
+    // First read per id (the check) sees the ended snapshot; the second (the final read) comes after a resume.
+    readSnapshot: (d, id) => {
+      const seen = (seam.reads[id] ?? 0) + 1
+      seam.reads[id] = seen
+      if (seen === 2) fs.writeFileSync(filesOf(id)[0], JSON.stringify(record2(id)))
+
+      return readEndedSnapshot(d, id)
+    },
+  })
+  seam.reads = {}
+  try {
+    const cookie = await loginCookie(seam.port)
+    writeSession('rc2', { ended: true, canEdit: false })
+    const one = await postTo(seam.port, '/api/sessions/rc2/remove', { cookie })
+    assert.equal(one.status, 409)
+    for (const file of filesOf('rc2')) assert.equal(fs.existsSync(file), true, file)
+    writeSession('rc3', { ended: true, canEdit: false })
+    const all = await postTo(seam.port, '/api/clear-ended', { cookie })
+    assert.equal(all.status, 200)
+    assert.equal(JSON.parse(all.body).removed, 0)
+    for (const file of filesOf('rc3')) assert.equal(fs.existsSync(file), true, file)
+  } finally {
+    await seam.close()
+    for (const id of ['rc2', 'rc3']) for (const file of filesOf(id)) fs.rmSync(file, { force: true })
+  }
 })

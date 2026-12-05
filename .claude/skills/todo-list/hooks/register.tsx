@@ -526,16 +526,52 @@ function writerTarget(tool: string, input: unknown): { filePath?: string; comman
 const builderDirOf = (sessionsDir: string | null): string | undefined =>
   sessionsDir === null ? undefined : sessionsDir.replace(/\/sessions\/?$/, '')
 
+// Where `path` lands once symbolic links are followed, walked one component at a time the way the
+// system does it: each existing component is replaced by where it leads before the next one, so a
+// ".." after a link goes up from the link's target, not from its spelling. A component that does not
+// exist yet (a Write may name a new file or folder) is kept as written. A relative path starts at
+// the session's working directory. undefined when the walk cannot run; the textual check in gate.ts
+// still applies then.
+const MAX_PATH_PARTS = 64
+
+async function realPathOf($: EngineInterface, path: string): Promise<string | undefined> {
+  const start = path.startsWith('/') ? '/' : await $.session.cwd().catch(() => undefined)
+  if (start === undefined || !start.startsWith('/')) return undefined
+  const parts = path.split('/').filter(part => part !== '' && part !== '.')
+  if (parts.length > MAX_PATH_PARTS) return undefined
+  const join = (dir: string, name: string): string => (dir === '/' ? `/${name}` : `${dir}/${name}`)
+  const parentOf = (dir: string): string => (dir.lastIndexOf('/') <= 0 ? '/' : dir.slice(0, dir.lastIndexOf('/')))
+  const startStat = await $.fs.stat(start, { resolve: true }).catch(() => undefined)
+  let current = (startStat?.realPath ?? start).replace(/(.)\/$/, '$1')
+  for (const part of parts) {
+    if (part === '..') {
+      current = parentOf(current)
+      continue
+    }
+    // Every component is looked up, even below a missing one: a ".." can climb back into folders that exist.
+    const next = join(current, part)
+    const stat = await $.fs.stat(next, { resolve: true }).catch(() => undefined)
+    current = (stat?.realPath ?? next).replace(/(.)\/$/, '$1')
+  }
+
+  return current
+}
+
 async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolean): Promise<GateDecision> {
   const { tool } = call
   const [stored, session, taskNow, current, cfg, snap] = await Promise.all([read($, planTool), read($, enforceSession), read($, task), read($, plan), read($, settings), read($, snapshot)])
-  const target = writerTarget(tool, call.input)
+  const writer = writerTarget(tool, call.input)
   const builderDir = builderDirOf(snap.dir)
+  // A file tool may name a symbolic link into the builder folder: resolve both ends here (gate.ts does no I/O).
+  const realPath = writer?.filePath !== undefined ? await realPathOf($, writer.filePath) : undefined
+  const builderRealDir = realPath !== undefined && builderDir !== undefined ? await realPathOf($, builderDir) : undefined
+  const target = writer !== undefined ? { ...writer, ...(realPath !== undefined ? { realPath } : {}) } : undefined
   const input = {
     approvalPending: awaitingApproval(current, await approvalIsRequired($)),
-    approvalText: approvalWaitText(cfg.webViewer),
+    approvalText: approvalWaitText(cfg.webViewer, current.nodes.length === 0),
     ...(target !== undefined ? { target } : {}),
     ...(builderDir !== undefined ? { builderDir } : {}),
+    ...(builderRealDir !== undefined ? { builderRealDir } : {}),
     ...(call.agentId !== undefined ? { agentId: call.agentId } : {}),
     tool,
     isPlanTool: isPlanTool(tool, stored.name),
@@ -571,7 +607,9 @@ async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolea
       files
         ? `Blocked ${tool}: the workflow builder's files are not for tools to write.`
         : waiting
-          ? `Blocked ${tool}: waiting for your approval of the plan. ${cfg.webViewer ? '/todo web opens it.' : '/todo approve approves it.'}`
+          ? current.nodes.length === 0
+            ? `Blocked ${tool}: the plan is empty and waits for you. /todo clear drops it.`
+            : `Blocked ${tool}: waiting for your approval of the plan. ${cfg.webViewer ? '/todo web opens it.' : '/todo approve approves it.'}`
           : `Blocked ${tool}: no plan yet. /todo off turns this off.`,
     )
   }
@@ -873,7 +911,7 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   const needsUser = await approvalIsRequired($)
   if (needsUser && isNewDraft(committed.prev, committed.next)) void guard($, 'open builder', undefined, () => maybeOpenBuilder($))
 
-  return awaitingApproval(committed.next, needsUser) ? `${applied.text}\n\n${approvalWaitText((await read($, settings)).webViewer)}` : applied.text
+  return awaitingApproval(committed.next, needsUser) ? `${applied.text}\n\n${approvalWaitText((await read($, settings)).webViewer, committed.next.nodes.length === 0)}` : applied.text
 }
 
 // Mirrors a successful TaskCreate/TaskUpdate/TodoWrite call into the plan (D10). The call has

@@ -304,9 +304,11 @@ export const matchCreated = (before, afterNodes, expected, known = new Map()) =>
   const found = []
   for (const item of expected) {
     const parent = item.parentId === null ? null : (known.get(item.parentId) ?? found.find(([tmp]) => tmp === item.parentId)?.[1] ?? item.parentId)
-    const hit = afterNodes.find(
-      node => !before.has(node.id) && !claimed.has(node.id) && parentOf(node) === parent && node.title === item.title,
-    )
+    // Same-titled new siblings are told apart by `rank` (their place among the batch's new siblings
+    // with that title), never by which one the list happens to hold first.
+    const fresh = sortedKids(afterNodes, parent).filter(node => !before.has(node.id) && node.title === item.title)
+    const ranked = Number.isInteger(item.rank) ? fresh[item.rank] : undefined
+    const hit = ranked !== undefined && !claimed.has(ranked.id) ? ranked : fresh.find(node => !claimed.has(node.id))
     if (hit !== undefined) {
       claimed.add(hit.id)
       found.push([item.id, hit.id])
@@ -314,6 +316,52 @@ export const matchCreated = (before, afterNodes, expected, known = new Map()) =>
   }
 
   return found
+}
+
+// Adds `rank` to each created step: its place, in display order, among the batch's created steps that
+// share its parent and title. `plan` is the plan after the batch.
+export const rankCreated = (plan, created) => {
+  const madeIds = new Set(created.map(item => item.id))
+
+  return created.map(item => ({
+    ...item,
+    rank: sortedKids(plan.nodes, item.parentId).filter(node => madeIds.has(node.id) && node.title === item.title).findIndex(node => node.id === item.id),
+  }))
+}
+
+// ---- undoing a remove
+
+// What each remove in `ops` takes out of `plan`: one group per remove, the step then its subtree in
+// display order, each as { oldId, parentId, title, position } (position = place among its siblings).
+// Taken before the batch is applied, because afterwards the steps are gone from the plan.
+export const removedGroups = (plan, ops) => {
+  let current = plan
+  const groups = []
+  let spare = 0
+  for (const op of ops) {
+    const root = op.op === 'remove' ? current.nodes.find(node => node.id === op.id) : undefined
+    if (root !== undefined) {
+      const walk = node => [
+        { oldId: node.id, parentId: parentOf(node), title: node.title, position: positionOf(current.nodes, node.id).index },
+        ...sortedKids(current.nodes, node.id).flatMap(walk),
+      ]
+      groups.push(walk(root))
+    }
+    current = applyOps(current, [op], () => `~spare${spare++}`).plan
+  }
+
+  return groups
+}
+
+// Pairs each removed step with the step the undo adds back for it: [{ oldId, tmpId }]. The undo is the
+// inverse batch, which re-adds the removes last-to-first, each as a step followed by its subtree in
+// display order; `created` is what applying it made. Matching is by place in that sequence, so steps that
+// share a title stay apart. Empty when the two do not line up (nothing is guessed).
+export const restorePairs = (groups, created) => {
+  const ordered = [...groups].reverse().flat()
+  if (ordered.length !== created.length || ordered.some((node, at) => node.title !== created[at].title)) return []
+
+  return ordered.map((node, at) => ({ oldId: node.oldId, tmpId: created[at].id }))
 }
 
 // Ops with step ids (id, parent) swapped through `map` (old id to new id).

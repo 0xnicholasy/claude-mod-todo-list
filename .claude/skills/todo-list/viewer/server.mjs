@@ -67,6 +67,7 @@ export const VERSION = readVersion()
 export const STATIC_FILES = {
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/chain-layout.mjs': { file: 'chain-layout.mjs', type: 'text/javascript; charset=utf-8' },
+  '/locked.css': { file: 'locked.css', type: 'text/css; charset=utf-8' },
   '/layout.mjs': { file: 'layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/ops.mjs': { file: 'ops.mjs', type: 'text/javascript; charset=utf-8' },
   '/sessions.mjs': { file: 'sessions.mjs', type: 'text/javascript; charset=utf-8' },
@@ -81,7 +82,7 @@ export const SECURITY_HEADERS = {
 }
 
 const LOCKED_PAGE =
-  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><body style="font-family:system-ui,sans-serif;padding:2rem">Open the viewer with /todo web in Claude Code.</body></html>'
+  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><link rel="stylesheet" href="/locked.css"><body><p>Open the viewer with /todo web in Claude Code.</p></body></html>'
 
 export const dirHashOf = dir => createHash('sha256').update(dir).digest('hex').slice(0, 16)
 
@@ -423,10 +424,43 @@ export const opsProblem = body => {
   return null
 }
 
+// Reads <id>.json (size-capped) and returns the sanitized snapshot, or null when it is missing, too
+// big or invalid.
+export const readEndedSnapshot = (dir, id) => {
+  try {
+    const file = path.join(dir, `${id}.json`)
+    if (fs.statSync(file).size > MAX_FILE_BYTES) return null
+
+    return sanitizeSnapshot(JSON.parse(fs.readFileSync(file, 'utf8')))
+  } catch {
+    return null
+  }
+}
+
+// Deletes an ended session's snapshot, inbox and ack files, and returns true. The snapshot is read
+// again right before the unlinks: if the session was resumed since the caller's check (the mod
+// rewrites <id>.json with ended:false), nothing is deleted and false is returned. The snapshot goes
+// first so a resume after the final check loses at most queued inbox edits; a resume landing between
+// the re-read and the first unlink (microseconds) loses its snapshot until the mod writes it again.
+// The edit counter is kept: should the session be resumed while this server
+// runs, its seq keeps rising past what the mod applied. `read` is injectable for tests.
+export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
+  const session = read(dir, id)
+  if (session === null || session.sessionId !== id || session.ended !== true) return false
+  for (const file of [path.join(dir, `${id}.json`), inboxFile(dir, id), ackFile(dir, id)]) {
+    try {
+      fs.unlinkSync(file)
+    } catch {
+      // Already gone.
+    }
+  }
+
+  return true
+}
+
 // Starts the server. `port: 0` takes any free port, and a taken port falls back to one. Resolves
 // { server, port, master, csrf, close, idle }. `master` is the secret kept in viewer.json: it only
 // asks for one-time login codes. A browser holds a random session id instead, never the master.
-
 export const startServer = ({
   dir,
   port = DEFAULT_PORT,
@@ -436,6 +470,7 @@ export const startServer = ({
   csrf = randomBytes(32).toString('base64url'),
   version = VERSION,
   pid = process.pid,
+  readSnapshot = readEndedSnapshot,
 }) =>
   new Promise((resolve, reject) => {
     const clients = new Set()
@@ -509,27 +544,6 @@ export const startServer = ({
       return false
     }
 
-    // Deletes an ended session's snapshot, inbox and ack files. The edit counter is kept: should the
-    // same session be resumed while this server runs, its seq keeps rising past what the mod applied.
-    const removeSessionFiles = id => {
-      for (const file of [path.join(dir, `${id}.json`), inboxFile(dir, id), ackFile(dir, id)]) {
-        try {
-          fs.unlinkSync(file)
-        } catch {
-          // Already gone.
-        }
-      }
-    }
-    const readEnded = id => {
-      try {
-        const file = path.join(dir, `${id}.json`)
-        if (fs.statSync(file).size > MAX_FILE_BYTES) return null
-
-        return sanitizeSnapshot(JSON.parse(fs.readFileSync(file, 'utf8')))
-      } catch {
-        return null
-      }
-    }
     const finishRemoval = (res, removed) => {
       store.invalidate()
       schedule()
@@ -542,10 +556,11 @@ export const startServer = ({
       if (!guardWrite(req, res)) return undefined
       req.resume()
       if (!SESSION_ID.test(id)) return failWith(res, 400, 'Bad session id')
-      const session = readEnded(id)
+      const session = readSnapshot(dir, id)
       if (session === null || session.sessionId !== id) return failWith(res, 404, 'Unknown session')
       if (!session.ended) return failWith(res, 409, 'The session has not ended')
-      removeSessionFiles(id)
+      // Checked again inside removeEndedSession: the session may have been resumed since the read above.
+      if (!removeEndedSession(dir, id, readSnapshot)) return failWith(res, 409, 'The session has not ended')
 
       return finishRemoval(res, 1)
     }
@@ -564,10 +579,9 @@ export const startServer = ({
       for (const entry of names) {
         const id = entry.name.slice(0, -'.json'.length)
         if (!SESSION_ID.test(id)) continue
-        const session = readEnded(id)
+        const session = readSnapshot(dir, id)
         if (session === null || session.sessionId !== id || !session.ended) continue
-        removeSessionFiles(id)
-        removed += 1
+        if (removeEndedSession(dir, id, readSnapshot)) removed += 1
       }
 
       return finishRemoval(res, removed)

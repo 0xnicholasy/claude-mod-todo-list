@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import { BLOCKED_TOOLS, MAX_DENIES, decideGate, denyText, INSTRUCTION_TEXT, normalizePath, onNewPrompt, onPlanTouched, planContext, touchesBuilderFiles, transition } from './gate'
 import type { GateInput } from './gate'
-import { approvalWaitText } from './approval'
-import { emptyPlan, setPlan } from './plan'
+import { approvalWaitText, awaitingApproval, commit } from './approval'
+import { emptyPlan, removeNode, setPlan } from './plan'
 import type { Plan } from './plan'
 
 const TOOL = 'mcp__todo-list__plan'
@@ -247,4 +247,31 @@ test('H12: the wait text names the builder only when the viewer is on', () => {
   expect(on.kind === 'deny' && on.message).toContain('Approve it in the workflow builder (/todo web) or the user can type /todo approve.')
   expect(off.kind === 'deny' && off.message).toContain('/todo approve')
   expect(off.kind === 'deny' && off.message).not.toContain('/todo web')
+})
+
+test('a plan Claude empties while it waits for approval still blocks Edit and Bash, and reads and the plan tool stay allowed', () => {
+  const draft = commit(emptyPlan(), planOf(['pending']), 'claude', 1)
+  expect(awaitingApproval(draft, true)).toBe(true)
+  const removed = removeNode(draft, draft.nodes[0]?.id ?? '', 2)
+  if ('error' in removed) throw new Error(removed.error)
+  const emptied = commit(draft, removed.plan, 'claude', 2)
+  // Touching the plan tool marks the task planned, as the plan tool handler does.
+  const task = onPlanTouched({ open: true, planned: false, denies: 0 })
+  const input = { ...base, approvalPending: awaitingApproval(emptied, true) }
+  for (const tool of ['Edit', 'Bash', 'Agent']) {
+    expect(transition(task, { ...input, tool }).decision).toMatchObject({ kind: 'deny', approval: true })
+  }
+  expect(transition(task, { ...input, tool: 'Read' }).decision.kind).toBe('allow')
+  expect(transition(task, { ...input, tool: TOOL, isPlanTool: true }).decision.kind).toBe('allow')
+})
+
+test('a symlink that resolves into the builder folder is a builder file', () => {
+  const builderDir = '/h/.claude/todo-list'
+  const target = { filePath: '/h/work/link.json', realPath: '/h/.claude/todo-list/viewer.json' }
+  expect(touchesBuilderFiles('Write', { filePath: '/h/work/link.json' }, builderDir)).toBe(false)
+  expect(touchesBuilderFiles('Write', target, builderDir)).toBe(true)
+  // The builder folder itself may be reached through a link: compare against its real path too.
+  expect(touchesBuilderFiles('Edit', { filePath: '/h/work/x.json', realPath: '/real/b/viewer.json' }, builderDir, '/real/b')).toBe(true)
+  expect(touchesBuilderFiles('Edit', { filePath: '/h/work/x.json', realPath: '/real/other/viewer.json' }, builderDir, '/real/b')).toBe(false)
+  expect(decideGate({ ...base, tool: 'Write', target, builderDir, planned: true })).toMatchObject({ kind: 'deny', files: true })
 })

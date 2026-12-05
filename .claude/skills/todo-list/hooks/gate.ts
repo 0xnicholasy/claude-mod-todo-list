@@ -72,21 +72,30 @@ export const normalizePath = (path: string): string => {
 // the folder that holds them (the parent of the sessions folder), when known. File tools are judged
 // by their target path; shell tools by whether the command names that folder. This guards against
 // mistakes, not a determined process: a shell command can build the path at run time.
+// `realPath` is where `filePath` lands once symbolic links are followed (the caller resolves it; this
+// file does no I/O), and `builderRealDir` is the same for the builder folder. A file tool is held when
+// either spelling of the target is inside either spelling of the folder.
 export const touchesBuilderFiles = (
   tool: string,
-  target: { filePath?: string; command?: string },
+  target: { filePath?: string; command?: string; realPath?: string },
   builderDir?: string,
+  builderRealDir?: string,
 ): boolean => {
-  const dir = builderDir !== undefined && builderDir !== '' ? normalizePath(builderDir) : undefined
+  const dirs = [builderDir, builderRealDir]
+    .filter((d): d is string => d !== undefined && d !== '')
+    .map(normalizePath)
   if (FILE_WRITER_TOOLS.has(tool) && target.filePath !== undefined) {
-    const path = normalizePath(target.filePath)
-    if (dir !== undefined && (path === dir || path.startsWith(`${dir}/`))) return true
+    const paths = [target.filePath, target.realPath].filter((p): p is string => p !== undefined).map(normalizePath)
+    for (const path of paths) {
+      if (dirs.some(dir => path === dir || path.startsWith(`${dir}/`))) return true
+      if (path.includes(`/${BUILDER_DIR_MARKER}/`) || path.endsWith(`/${BUILDER_DIR_MARKER}`)) return true
+    }
 
-    return path.includes(`/${BUILDER_DIR_MARKER}/`) || path.endsWith(`/${BUILDER_DIR_MARKER}`)
+    return false
   }
   if (SHELL_TOOLS.has(tool) && target.command !== undefined) {
     const command = target.command.toLowerCase()
-    if (dir !== undefined && command.includes(dir)) return true
+    if (dirs.some(dir => command.includes(dir))) return true
 
     return command.includes(BUILDER_DIR_MARKER)
   }
@@ -112,9 +121,10 @@ export type GateInput = {
   // True while approval is required and the plan is a draft. Absent counts as false.
   approvalPending?: boolean
   // What a writer call targets: the file path of a file tool, the command of a shell tool.
-  target?: { filePath?: string; command?: string }
+  target?: { filePath?: string; command?: string; realPath?: string }
   // The folder holding the builder's files, when the session knows it.
   builderDir?: string
+  builderRealDir?: string
   // The wait text to give (it names the builder only when the web viewer is on).
   approvalText?: string
 }
@@ -130,7 +140,7 @@ export const PAUSE_TOAST = 'Plan enforcement paused for this turn'
 // plan-tool name, used only in the deny text.
 export const decideGate = (input: GateInput): GateDecision => {
   // The builder's files are never written by a tool call, approved or not, main loop or subagent.
-  if (input.target !== undefined && touchesBuilderFiles(input.tool, input.target, input.builderDir)) {
+  if (input.target !== undefined && touchesBuilderFiles(input.tool, input.target, input.builderDir, input.builderRealDir)) {
     return { kind: 'deny', message: BUILDER_FILES_TEXT, files: true }
   }
   // The approval wait comes first and has no pause: only a guard failure, an unregistered or
