@@ -257,6 +257,11 @@ const defaultRun = (file, args) =>
 // Caps keep the long-lived viewer process from growing with every commit it sees.
 const blobCache = new Map()
 const refsCache = new Map()
+// Tests reset the caches to see a ref change at once; the server lives with the 5 s refs TTL.
+export const clearChainCaches = () => {
+  blobCache.clear()
+  refsCache.clear()
+}
 const remember = (map, key, value, cap) => {
   map.delete(key)
   map.set(key, value)
@@ -378,9 +383,13 @@ const ORDER = { active: 0, unknown: 1, complete: 2 }
 export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxBytes = DEFAULT_MAX_BYTES } = {}) => {
   const info = gitInfoOf(cwd)
   if (info === null) return { repo: null, branch: null, chains: [] }
-  const files = workingTreeChains(info, maxBytes)
-  const fromGit = await gitChains(info, new Set(files.map(chain => chain.slug)), run, maxBytes)
-  const chains = [...files, ...fromGit]
+  // The feature branch is the source of truth (the ultraplan /implement skill reads TODO.md from
+  // origin/feat/<slug>): a per-todo checkout holds a copy that is stale for every other todo. The
+  // working-tree file counts only when no feat/<slug> ref holds the plan, e.g. once it has landed.
+  const fromGit = await gitChains(info, new Set(), run, maxBytes)
+  const inGit = new Set(fromGit.map(chain => chain.slug))
+  const files = workingTreeChains(info, maxBytes).filter(chain => !inGit.has(chain.slug))
+  const chains = [...fromGit, ...files]
     .sort((a, b) => ORDER[a.status] - ORDER[b.status] || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, MAX_CHAINS)
 

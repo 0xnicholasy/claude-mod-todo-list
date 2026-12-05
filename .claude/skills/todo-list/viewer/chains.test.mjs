@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { gitInfoOf, parseUltraplan, readChains, todoOfBranch } from './chains.mjs'
+import { clearChainCaches, gitInfoOf, parseUltraplan, readChains, todoOfBranch } from './chains.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const temp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)))
@@ -197,6 +197,23 @@ test('discovery: a plan only in a branch ref is a git source, a working-tree fil
   assert.equal(viaFile.chains[0].sessionTodo, null)
 })
 
+test('the feat/<slug> ref wins over a working-tree copy, which counts only without a ref', async () => {
+  const root = makeRepo()
+  git(root, 'switch', '-c', 'feat/demo-t01', 'feat/demo')
+  // The per-todo checkout marks its own todo done before the PR merges; the feature branch has not.
+  const file = path.join(root, 'docs/demo/TODO.md')
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^### T01 .*\n- status: .*$/m, match => match.replace(/status: .*$/, 'status: done (#9, 2026-12-06)')))
+  const fromRef = (await readChains({ cwd: root, sessions: [] })).chains[0]
+  assert.equal(fromRef.source.kind, 'git')
+  assert.notEqual(fromRef.todos.find(todo => todo.id === 'T01').statusText, 'done (#9, 2026-12-06)')
+  // No ref holds the plan any more (the feature landed and its branch is gone): the file is shown.
+  git(root, 'branch', '-D', 'feat/demo')
+  clearChainCaches()
+  const fromFile = (await readChains({ cwd: root, sessions: [] })).chains[0]
+  assert.equal(fromFile.source.kind, 'file')
+  assert.equal(fromFile.todos.find(todo => todo.id === 'T01').statusText, 'done (#9, 2026-12-06)')
+})
+
 test('a git failure or a stubbed run gives no git chains and no error', async () => {
   const root = makeRepo()
   const result = await readChains({ cwd: root, sessions: [], run: async () => { throw new Error('no git') } })
@@ -248,7 +265,8 @@ test('a linked worktree (.git file) is found; its branch maps to a todo and live
   const result = await readChains({ cwd: wt, sessions, sessionId: 'mine' })
   assert.equal(result.branch, 'feat/demo-t02')
   const chain = result.chains[0]
-  assert.equal(chain.source.kind, 'file')
+  // feat/demo holds the plan, so the worktree's own copy is not what is shown.
+  assert.deepEqual(chain.source, { kind: 'git', label: 'feat/demo' })
   assert.equal(chain.sessionTodo, 'T02')
   assert.deepEqual(chain.todoSessions, { T02: ['mine'] })
 })
