@@ -296,6 +296,7 @@ button {
 /* ---- header */
 
 .head {
+  position: relative;
   background: var(--bg);
 }
 
@@ -483,11 +484,20 @@ button {
   stroke: var(--accent);
 }
 
+/* Over the canvas, out of the flow: appearing or clearing never moves what is under the pointer. */
 .notice {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 6;
   padding: 8px 16px 10px;
   font-size: 13px;
   color: var(--blocked);
+  background: var(--card);
   border-bottom: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
 }
 
 /* ---- composer */

@@ -21,7 +21,10 @@ import {
   outdentOp,
   pasteOps,
   positionOf,
+  rankCreated,
   remapOps,
+  removedGroups,
+  restorePairs,
   sortedKids,
   specCount,
   specOf,
@@ -240,7 +243,14 @@ const csrf = async force => {
 
 const idsIn = ops => ops.flatMap(op => [op.id, op.parent].filter(isTmp))
 
+// A batch that brought steps back by undo and then failed: the old ids must not keep pointing at
+// temporary ids that will never be saved, or a later redo waits for them and fails.
+const dropRestore = (state, entry) => {
+  for (const item of entry.restoreOf) if (state.idMap.get(item.oldId) === item.tmpId) state.idMap.delete(item.oldId)
+}
+
 const failEntry = (state, entry, message) => {
+  dropRestore(state, entry)
   state.pending = state.pending.filter(item => item !== entry)
   state.saved = { error: message }
   state.notice = `Not saved: ${message}`
@@ -286,7 +296,7 @@ const postEntry = async (sessionId, entry) => {
 
 // Applies a batch on the page at once and queues it for the server. `record` says how it joins the
 // undo history: 'edit' (new work, clears redo), 'redo' (keeps redo) or false (not recorded).
-const perform = (view, ops, { record = 'edit', onFail, restoreOf } = {}) => {
+const perform = (view, ops, { record = 'edit', onFail, restoreGroups } = {}) => {
   if (!editable(view) || ops.length === 0) return null
   const sessionId = view.sessionId
   const state = editsOf(sessionId)
@@ -302,14 +312,21 @@ const perform = (view, ops, { record = 'edit', onFail, restoreOf } = {}) => {
     baseRev: raw.plan.rev ?? 0,
     beforeIds: new Set(raw.plan.nodes.map(node => node.id)),
     created: [],
-    restoreOf: restoreOf ?? [],
+    restoreOf: [],
     onFail,
   }
   const applied = applyOps(shown.plan, ops, idSource(entry.ids, makeId))
-  entry.created = applied.created
+  entry.created = rankCreated(applied.plan, applied.created)
+  // Steps this batch brings back for an undone remove: old id to the temporary id of the restored step.
+  if (restoreGroups) entry.restoreOf = restorePairs(restoreGroups, applied.created)
+  // Until the server answers, the old id points at the temporary one, so a redo right away still
+  // finds the step; settle then points it at the real id. An old id that is itself temporary is
+  // left alone: mapping it would let a batch waiting for that id's real value post too early.
+  for (const item of entry.restoreOf) if (!isTmp(item.oldId)) state.idMap.set(item.oldId, item.tmpId)
   if (record) {
     const inverse = inverseBatch(shown.plan, ops, idSource(entry.ids, makeId))
-    if (inverse !== null) state.undo.push({ forward: ops, inverse })
+    // removed is read now: once the batch is shown, the removed steps are gone from the plan.
+    if (inverse !== null) state.undo.push({ forward: ops, inverse, removed: removedGroups(shown.plan, ops) })
     if (record === 'edit') state.redo = []
   }
   state.pending.push(entry)
@@ -324,12 +341,11 @@ const perform = (view, ops, { record = 'edit', onFail, restoreOf } = {}) => {
 // Drops pending batches the server has answered, and learns the real ids of steps the page added.
 const settle = (state, entry, raw) => {
   state.pending = state.pending.filter(item => item !== entry)
-  const expected = entry.created.map(item => ({ id: item.id, parentId: item.parentId, title: item.title }))
+  const expected = entry.created.map(item => ({ id: item.id, parentId: item.parentId, title: item.title, rank: item.rank }))
   const found = matchCreated(entry.beforeIds, raw.plan.nodes, expected, state.idMap)
   // A step brought back by undo has a new id: later edits that named the old one follow it.
   for (const item of entry.restoreOf) {
-    const root = entry.created.find(made => made.title === item.title && made.parentId === item.parentId)
-    const match = root && found.find(([from]) => from === root.id)
+    const match = found.find(([from]) => from === item.tmpId)
     if (match) state.idMap.set(item.oldId, match[1])
   }
   for (const [from, to] of found) {
@@ -357,6 +373,7 @@ const reconcile = sessionId => {
     const result = (raw.acks ?? []).find(item => item.seq === entry.seq) ?? (raw.lastAck?.seq === entry.seq ? raw.lastAck : undefined)
     if (result === undefined) {
       if (now - entry.postedAt > GIVE_UP_MS) {
+        dropRestore(state, entry)
         state.pending = state.pending.filter(item => item !== entry)
         state.notice = 'Not saved: Claude Code has not picked up the change yet. Is the session still open?'
         state.saved = { error: 'Claude Code did not respond' }
@@ -365,6 +382,7 @@ const reconcile = sessionId => {
       continue
     }
     if (!result.ok) {
+      dropRestore(state, entry)
       state.pending = state.pending.filter(item => item !== entry)
       state.saved = { error: result.error ?? 'Rejected' }
       state.notice = `Not saved: ${result.error ?? 'Rejected'}`
@@ -388,16 +406,10 @@ const undo = view => {
   const state = editsOf(view.sessionId)
   const item = state.undo.pop()
   if (item === undefined) return
-  const shown = displayOf(rawOf(view.sessionId))
-  const restoreOf = item.forward
-    .filter(op => op.op === 'remove')
-    .map(op => shown.plan.nodes.find(node => node.id === realId(state, op.id)))
-    .filter(node => node !== undefined)
-    .map(node => ({ oldId: node.id, parentId: node.parentId ?? null, title: node.title }))
   const ops = remapOps(item.inverse, state.idMap)
   // A step brought back by undo gets a new id; later edits that named the old one follow it.
   state.redo.push({ forward: item.forward })
-  perform(view, ops, { record: false, restoreOf })
+  perform(view, ops, { record: false, restoreGroups: item.removed })
 }
 
 const redo = view => {
@@ -1656,6 +1668,18 @@ let confirmClear = false
 let listNotice = ''
 
 // The list is rebuilt on every event and tick; keep keyboard focus and scroll across it.
+// On the narrow strip the list scrolls and the selected row can sit out of view. Bring it in once per
+// selection, not on every redraw, so the person's own scrolling is left alone.
+let revealedSession = null
+const revealSelected = () => {
+  const row = listEl.querySelector('.item.selected')
+  const id = selectedSession()?.sessionId ?? null
+  if (id === null) revealedSession = null
+  if (!(row instanceof HTMLElement) || id === revealedSession) return
+  revealedSession = id
+  row.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
 const renderList = () => {
   const active = document.activeElement
   const focusKey = active instanceof HTMLElement && listEl.contains(active) ? active.dataset.focusKey : undefined
@@ -1663,6 +1687,7 @@ const renderList = () => {
   renderListRows()
   listEl.scrollTop = scrollTop
   listEl.scrollLeft = scrollLeft
+  revealSelected()
   if (!focusKey) return
   const restore = key => listEl.querySelector(`[data-focus-key="${CSS.escape(key)}"]`)
   let target = restore(focusKey)

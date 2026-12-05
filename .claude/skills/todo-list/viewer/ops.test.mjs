@@ -4,6 +4,7 @@ import {
   addAfterOp,
   addChildOp,
   applyOps,
+  descendantIds,
   dropOp,
   duplicateOps,
   fitsLimits,
@@ -16,6 +17,9 @@ import {
   matchCreated,
   MAX_DEPTH,
   pasteOps,
+  rankCreated,
+  removedGroups,
+  restorePairs,
   specCount,
   outdentOp,
   remapOps,
@@ -244,4 +248,49 @@ test('fitsLimits refuses a batch that would pass the step or edit limits the mod
   assert.equal(fitsLimits({ title: '', nodes }, [withKids]), false)
   const many = Array.from({ length: MAX_OPS + 1 }, (_, i) => ({ op: 'update', id: `n${i % 3}`, patch: { title: 'x' } }))
   assert.equal(fitsLimits({ title: '', nodes: [] }, many), false)
+})
+
+// The page's undo then redo of a batch of removes, with the server giving every restored step a new id
+// (and listing the new steps in reverse, so a same-title match cannot lean on list order).
+const undoThenRedo = (start, removeOps) => {
+  const groups = removedGroups(start, removeOps)
+  const inverse = inverseBatch(start, removeOps, idSource([], mk('x')))
+  const afterRemove = applyOps(start, removeOps, idSource([], mk('x'))).plan
+  const undone = applyOps(afterRemove, inverse, idSource([], mk('t')))
+  const before = new Set(afterRemove.nodes.map(item => item.id))
+  const real = new Map(undone.plan.nodes.filter(item => !before.has(item.id)).map((item, at) => [item.id, `real${at}`]))
+  const swap = id => real.get(id) ?? id
+  const server = {
+    ...undone.plan,
+    nodes: undone.plan.nodes.map(item => ({ ...item, id: swap(item.id), parentId: item.parentId === null ? null : swap(item.parentId) })).reverse(),
+  }
+  const found = matchCreated(before, server.nodes, rankCreated(undone.plan, undone.created))
+  const idMap = new Map()
+  for (const pair of restorePairs(groups, undone.created)) {
+    const hit = found.find(([from]) => from === pair.tmpId)
+    if (hit) idMap.set(pair.oldId, hit[1])
+  }
+  for (const [from, to] of found) idMap.set(from, to)
+
+  return { server, redone: applyOps(server, remapOps(removeOps, idMap), idSource([], mk('y'))) }
+}
+
+test('redo after undoing a delete removes the restored step and its subtree again', () => {
+  const start = plan()
+  const target = start.nodes.find(item => start.nodes.some(kid => kid.parentId === item.id))
+  const { server, redone } = undoThenRedo(start, [{ op: 'remove', id: target.id }])
+  assert.equal(server.nodes.length, start.nodes.length)
+  assert.equal(redone.failed, 0)
+  assert.equal(redone.plan.nodes.length, start.nodes.length - (1 + descendantIds(start.nodes, target.id).size))
+  assert.equal(redone.plan.nodes.some(item => item.title === target.title), false)
+})
+
+test('undoing a delete of two same-title siblings keeps them apart so redo removes both', () => {
+  const start = {
+    title: 'P',
+    nodes: [node('a', null, 'Keep'), node('b', null, 'Copy', { order: 1 }), node('c', null, 'Copy', { order: 2 }), node('d', null, 'Tail', { order: 3 })],
+  }
+  const { redone } = undoThenRedo(start, [{ op: 'remove', id: 'b' }, { op: 'remove', id: 'c' }])
+  assert.equal(redone.failed, 0)
+  assert.deepEqual(redone.plan.nodes.map(item => item.title).sort(), ['Keep', 'Tail'])
 })
