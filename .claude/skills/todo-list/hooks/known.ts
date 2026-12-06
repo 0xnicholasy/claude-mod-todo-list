@@ -1,6 +1,7 @@
 import type { Plan } from '../types'
 import { QUOTE_CHARS } from './edits'
 import { currentNode } from './plan'
+import { formatForModel } from './plan-tool'
 import { clean } from './sanitize'
 
 // What the model has already been shown of the plan. The plan tree is resent only when it differs from the
@@ -28,7 +29,13 @@ export const shouldSendPlan = (current: string, stored: string | null): boolean 
 // enough to keep its copy of the plan: steps added, removed or moved (ids shift), a how, done-when or note text
 // changed (the list names the field, not the text), a title the list cuts short (longer than QUOTE_CHARS), or
 // another current step (the tree prints how and done-when for the current step only).
+// The ids of the steps the model's tree lists. A finished subtree is one line, so its inner steps are absent.
+// Only a step's header line starts with an id and a bracketed status; how and done-when lines start with a label.
+const HEADER_ID = /^ *(\d+(?:\.\d+)*) \[/gm
+const listedIds = (plan: Plan): Set<string> => new Set([...formatForModel(plan).matchAll(HEADER_ID)].map(m => m[1] ?? ''))
+
 export const needsTree = (before: Plan, after: Plan): boolean => {
+  if (before.title !== after.title && clean(after.title).length > QUOTE_CHARS) return true
   if (before.nodes.length !== after.nodes.length) return true
   for (const [i, a] of after.nodes.entries()) {
     const b = before.nodes[i]
@@ -37,5 +44,10 @@ export const needsTree = (before: Plan, after: Plan): boolean => {
     if (b.title !== a.title && clean(a.title).length > QUOTE_CHARS) return true
   }
 
-  return currentNode(before)?.id !== currentNode(after)?.id
+  if (currentNode(before)?.id !== currentNode(after)?.id) return true
+  // A step reopened or finished inside a collapsed subtree changes which steps the tree lists, though the current step stays.
+  const was = listedIds(before)
+  const now = listedIds(after)
+
+  return was.size !== now.size || [...now].some(id => !was.has(id))
 }

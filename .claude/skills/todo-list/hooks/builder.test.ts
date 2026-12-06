@@ -189,6 +189,55 @@ test('an edit that the change list fully names omits the tree; a structural edit
   expect(w.rows.join('\n')).toContain('Ship it')
 })
 
+// A test using this registers on('session.compact', ...) before start.
+const compact = async ($: Engine): Promise<void> => {
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+}
+
+test('after a compaction a status-only viewer edit sends the tree, because the model no longer holds the plan', async ($, on) => {
+  on('session.compact', async (_$, e) => ({ messages: e.messages }))
+  const w = await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call(SET)
+  await compact($)
+  w.rows.length = 0
+  await send(w, 1, [{ op: 'update', id: '2', patch: { status: 'blocked' } }])
+  expect(w.rows.join('\n')).toContain('set status of 2 to blocked')
+  expect(w.rows.join('\n')).toContain('Current plan')
+  // The note carried the tree, so the next status-only edit is short again.
+  w.rows.length = 0
+  await send(w, 2, [{ op: 'update', id: '2', patch: { status: 'pending' } }])
+  expect(w.rows.join('\n')).not.toContain('Current plan')
+})
+
+test('after a compaction a plan tool update answers with the full tree, then with the short line', async ($, on) => {
+  on('session.compact', async (_$, e) => ({ messages: e.messages }))
+  await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call(SET)
+  const update = { tool: TOOL, op: 'update', updates: [{ id: '1', status: 'in_progress' }] }
+  expect(String((await $.tool.call(update)).result)).not.toContain('2 [pending]')
+  await compact($)
+  const full = String((await $.tool.call({ ...update, updates: [{ id: '1', status: 'completed' }] })).result)
+  expect(full).toContain('2 [pending] (owner: user) Build')
+  const short = String((await $.tool.call({ ...update, updates: [{ id: '2', status: 'in_progress' }] })).result)
+  expect(short).not.toContain('1 [completed]')
+})
+
+test('a viewer edit that reopens a step inside a collapsed finished subtree sends the tree', async ($, on) => {
+  const w = await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const nodes = [{ title: 'Group', children: [{ title: 'Part A' }, { title: 'Part B' }] }, { title: 'Next', children: [{ title: 'Part C' }] }]
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Nested', nodes })
+  await $.tool.call({ tool: TOOL, op: 'update', updates: [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'completed' }, { id: '2.1', status: 'in_progress' }] })
+  expect(await show($)).toContain('2 finished sub-steps hidden')
+  w.rows.length = 0
+  await send(w, 1, [{ op: 'update', id: '1.2', patch: { status: 'pending' } }])
+  expect(w.rows.join('\n')).toContain('set status of 1.2 to pending')
+  expect(w.rows.join('\n')).toContain('Current plan')
+  expect(w.rows.join('\n')).toContain('1.2 [pending] Part B')
+})
+
 test('the viewer approving applies only with the current rev, and a stale rev is refused in the ack', async ($, on) => {
   const w = await start($, on)
   await $.tool.call(SET)
