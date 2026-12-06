@@ -2,7 +2,8 @@
 // Enforces the shared claude-mods rules for this mod repo. Run: npm run lint:rules
 // Canonical copy: claude-mods/template/scripts/check-rules.mjs. Edit it there and copy it to every mod.
 //
-//   --update-baseline   rewrite the ratchet counts in package.json "codeRules.baseline"
+//   --update-baseline   lower the ratchet counts in package.json "codeRules.baseline" to what is found. It never raises
+//                       a count or adds a file: raising one is a hand edit to package.json, so it shows in review.
 //   --lock-vendor       record the sha256 of every file under vendor/ in package.json "codeRules.vendorSha256"
 //
 // Rules:
@@ -167,11 +168,15 @@ function ratchet(rule, found, base, advice) {
 const counts = (found) => Object.fromEntries(Object.entries(found).sort().map(([f, h]) => [f, h.length]))
 
 if (args.has('--update-baseline')) {
-  config.baseline = { 'any-unknown': counts(anyUnknown), 'module-state': counts(moduleState) }
-} else {
-  ratchet('any-unknown', anyUnknown, baseline['any-unknown'] ?? {}, 'Add a comment on the line, or the line above, saying why the type cannot be narrower; or narrow it.')
-  ratchet('module-state', moduleState, baseline['module-state'] ?? {}, `Keep state in $.state atoms declared in ${modDir}/types/index.d.ts, not in module variables.`)
+  // Lower-only: a file keeps min(found, allowed); a file missing from the baseline stays at 0, so new violations still fail below.
+  for (const [rule, found] of [['any-unknown', anyUnknown], ['module-state', moduleState]]) {
+    const base = baseline[rule] ?? {}
+    baseline[rule] = Object.fromEntries(Object.entries(counts(found)).filter(([f]) => base[f]).map(([f, n]) => [f, Math.min(n, base[f])]))
+  }
+  config.baseline = baseline
 }
+ratchet('any-unknown', anyUnknown, baseline['any-unknown'] ?? {}, 'Add a comment on the line, or the line above, saying why the type cannot be narrower; or narrow it.')
+ratchet('module-state', moduleState, baseline['module-state'] ?? {}, `Keep state in $.state atoms declared in ${modDir}/types/index.d.ts, not in module variables.`)
 
 // logic-tested: modules under hooks/ that declare a function need a test beside them. register.tsx only wires hooks.
 const FUNCTION_KINDS = new Set([ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.FunctionExpression, ts.SyntaxKind.ArrowFunction,
