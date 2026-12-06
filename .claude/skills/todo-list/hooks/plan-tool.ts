@@ -407,7 +407,6 @@ export const formatForModel = (plan: Plan): string => {
 
 // The reply to an update op: what changed and where the plan stands, not the tree. The model made the
 // change itself and already holds the tree.
-const NEXT_TITLE_CHARS = 60
 const MAX_BLOCKED_IDS = 8
 
 export const formatUpdateResult = (plan: Plan, updates: readonly NodeUpdate[]): string => {
@@ -416,14 +415,15 @@ export const formatUpdateResult = (plan: Plan, updates: readonly NodeUpdate[]): 
   const changed = [...counts].map(([status, n]) => `${n} ${status}`).join(', ')
   const { done, total } = progress(plan)
   const cur = currentNode(plan)
-  const title = cur === null ? '' : clean(cur.title).slice(0, NEXT_TITLE_CHARS)
   const blocked = plan.nodes.filter(n => n.status === 'blocked' && !plan.nodes.some(k => k.parentId === n.id)).map(n => n.id)
   const none = blocked.length === 0 ? 'no step left' : `no step ready; ${blocked.length} blocked: ${blocked.slice(0, MAX_BLOCKED_IDS).join(', ')}${blocked.length > MAX_BLOCKED_IDS ? ', ...' : ''}`
-  const next = cur === null ? none : `next: ${cur.id} ${title}`
+  // The next step's line is the tree's own header line (status, owner tag, [parallel] and note), without its indent.
+  const block = cur === null ? [] : blockFor(plan, cur, true)
+  const next = cur === null ? none : `next: ${(block[0] ?? '').trimStart()}`
   const head = changed === '' ? `Updated ${updates.length} step${updates.length === 1 ? '' : 's'}.` : `Updated: ${changed}.`
 
   // The next step's how and done-when, in the tree's format: the tree shows them for the current step only.
-  const detail = cur === null ? [] : blockFor(plan, cur, true).slice(1)
+  const detail = block.slice(1)
 
   return [`${head} Plan ${done}/${total} done; ${next}`, ...detail].join('\n')
 }

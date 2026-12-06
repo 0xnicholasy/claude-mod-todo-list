@@ -7,9 +7,9 @@ import { needsRefit } from './fit'
 import type { PaneFit } from './fit'
 import { approvalOf, approvalRequired, approvalWaitText, approvedPromptText, approvePlan, awaitingApproval, commit } from './approval'
 import type { ApproveResult } from './approval'
-import { ackText, applyBatch, changesCut, editNote, emptyAck, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
+import { ackText, applyBatch, changesCut, editNote, emptyAck, MAX_INBOX_FILE_BYTES, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { AckResult, BatchOutcome, InboxBatch } from './edits'
-import type { GateDecision, GateTransition } from './gate'
+import type { GateDecision, GateInput, GateTransition } from './gate'
 import { FILE_WRITER_TOOLS, INSTRUCTION_ID, INSTRUCTION_TEXT, onNewPrompt, onPlanTouched, planContext, SHELL_TOOLS, transition } from './gate'
 import { DROPPED_NOT_MIRRORED, DROPPED_UNRECOGNISED, ingestTaskCreate, ingestTaskUpdate, ingestTodoWrite } from './ingest'
 import type { IngestResult } from './ingest'
@@ -30,7 +30,7 @@ import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
-import { COPIED_TEXT, copyFailedText, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, GAP, NOT_OPENED_TEXT, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
+import { COPIED_TEXT, copyFailedText, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
 // D4: the registered name is `mcp__<plugin>__<name>`, confirmed by the T01 spike (Q1).
@@ -71,7 +71,9 @@ const enforceSession = atom({ plugin: 'todo-list', key: 'enforceSession' } as co
 const approvalSession = atom({ plugin: 'todo-list', key: 'approvalSession' } as const, true as boolean)
 // Whether a person is at the session (session.start's isInteractive). Assumed true until session.start
 // says otherwise, so a /clear (which resets the atoms and fires no session.start) never lifts the gate
-// of an interactive session; a headless run never clears.
+// of an interactive session; a headless run never clears. The default stays true: the wrong guess for a
+// headless run is a blocked tool call the person can lift with /todo approval off, while the wrong guess
+// for an interactive session would drop its approval gate. session.start sets it first, in its own guard.
 const interactive = atom({ plugin: 'todo-list', key: 'interactive' } as const, true as boolean)
 // The plugin options the deep helpers need. Set at session.start and every turn.start (after a /clear
 // the atoms are back to these defaults, which are the options' own defaults).
@@ -79,7 +81,8 @@ const settings = atom({ plugin: 'todo-list', key: 'settings' } as const, { appro
 // The user's edit channel: the last batch applied (so a reload does not replay it), the results the
 // ack file reports, whether the poll timer was started, and a claim so two ticks never apply at once.
 // `started` is the time of the last tick (0: never), `busy` the time a tick claimed the inbox (0: free;
-// a claim older than BUSY_LEASE_MS is void), `pendingAck` the ack text not yet written to disk.
+// a claim older than BUSY_LEASE_MS is void), `pendingAck` the ack text not yet written to disk,
+// `oversizeLogged` whether an inbox file over the size cap was already logged (once, not every poll).
 const inbox = atom({ plugin: 'todo-list', key: 'inbox' } as const, {
   lastAppliedSeq: 0,
   lastAck: null,
@@ -87,6 +90,7 @@ const inbox = atom({ plugin: 'todo-list', key: 'inbox' } as const, {
   started: 0,
   busy: 0,
   pendingAck: null,
+  oversizeLogged: false,
 } as {
   lastAppliedSeq: number
   lastAck: { seq: number; ok: boolean; error?: string; warning?: string } | null
@@ -94,6 +98,7 @@ const inbox = atom({ plugin: 'todo-list', key: 'inbox' } as const, {
   started: number
   busy: number
   pendingAck: string | null
+  oversizeLogged: boolean
 })
 // Whether the builder was opened for a draft this session.
 const builderOpened = atom({ plugin: 'todo-list', key: 'builderOpened' } as const, false as boolean)
@@ -130,9 +135,11 @@ const snapshot = atom({ plugin: 'todo-list', key: 'snapshot' } as const, {
 
 // What the pane was last re-opened for; null until the first re-open. Written only from refitPane
 // (state writes are refused while a render draws).
-// The port of the last viewer launch this session. The pane draws it; a login code is never kept.
-const viewerAddress = atom({ plugin: 'todo-list', key: 'viewerAddress' } as const, null as { port: number } | null)
 const paneFit = atom({ plugin: 'todo-list', key: 'paneFit' } as const, null as PaneFit | null)
+// The port the last viewer start answered with; null before any, and after a start that failed. The pane
+// draws it; a login code is never kept. Another session may restart the viewer on another port, and the
+// mod has no signal for that, so the address is only as fresh as the last Open, Copy or /todo web.
+const viewerAddress = atom({ plugin: 'todo-list', key: 'viewerAddress' } as const, null as { port: number } | null)
 
 // Whether the first prompt may still open the pane: 'armed' at an eligible session.start, 'done'
 // once the first prompt has had its one chance. Never re-armed, so a pane the person closes stays
@@ -345,10 +352,9 @@ async function startViewer($: EngineInterface): Promise<{ url: string } | { erro
   const dir = known ?? snapshotDir(await envOf($, 'CLAUDE_CONFIG_DIR'), await envOf($, 'HOME'))
   if (dir === undefined) return { error: 'Could not find the home directory for the viewer.' }
   const started = await ensureViewer($, dir)
-  if ('url' in started) {
-    const port = portOf(started.url)
-    if (port !== undefined) await update($, viewerAddress, () => ({ port }))
-  }
+  // Every ensure answers with the live port; one that failed leaves no known viewer to draw.
+  const port = 'url' in started ? portOf(started.url) : undefined
+  await update($, viewerAddress, cur => (port === undefined ? null : cur?.port === port ? cur : { port }))
 
   return started
 }
@@ -431,7 +437,9 @@ function debugLog($: EngineInterface, text: string): void {
 // `/todo` re-opens at the height the plan wants now.
 async function openPane($: EngineInterface, resize = false): Promise<void> {
   const [p, a] = await Promise.all([read($, plan), read($, activity)])
-  const rows = paneRows(p, a, (await read($, settings)).webViewer ? FOOTER_ROWS : 0)
+  // The width is the one asked for below; the footer is not drawn in a subagent view, which this pane never is.
+  const footerRows = footerRowsFor({ webViewer: (await read($, settings)).webViewer, agentView: false, port: null, width: PANE_COLUMNS, bodyRows: 0 })
+  const rows = paneRows(p, a, footerRows)
   if (resize && (await $.ui.panes()).some(pane => pane.id === PANE)) await $.ui.close({ id: PANE })
   await $.ui.open({ id: PANE, title: 'Plan', rows, columns: PANE_COLUMNS })
 }
@@ -597,18 +605,28 @@ async function realPathOf($: EngineInterface, path: string): Promise<string | un
   return current
 }
 
+// Whether Claude must wait for the user's approval now, and whether the plan is empty, read together.
+async function approvalView($: EngineInterface): Promise<{ pending: boolean; empty: boolean }> {
+  const [p, required] = await Promise.all([read($, plan), approvalIsRequired($)])
+
+  return { pending: awaitingApproval(p, required), empty: p.nodes.length === 0 }
+}
+
+// How many times a decision is redone because the approval state moved under it.
+const MAX_GATE_REDOS = 2
+
 async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolean): Promise<GateDecision> {
   const { tool } = call
-  const [stored, session, taskNow, current, cfg, snap] = await Promise.all([read($, planTool), read($, enforceSession), read($, task), read($, plan), read($, settings), read($, snapshot)])
+  const [stored, session, taskNow, cfg, snap] = await Promise.all([read($, planTool), read($, enforceSession), read($, task), read($, settings), read($, snapshot)])
   const writer = writerTarget(tool, call.input)
   const builderDir = builderDirOf(snap.dir)
   // A file tool may name a symbolic link into the builder folder: resolve both ends here (gate.ts does no I/O).
   const realPath = writer?.filePath !== undefined ? await realPathOf($, writer.filePath) : undefined
   const builderRealDir = realPath !== undefined && builderDir !== undefined ? await realPathOf($, builderDir) : undefined
   const target = writer !== undefined ? { ...writer, ...(realPath !== undefined ? { realPath } : {}) } : undefined
-  const input = {
-    approvalPending: awaitingApproval(current, await approvalIsRequired($)),
-    approvalText: approvalWaitText(cfg.webViewer, current.nodes.length === 0),
+  const inputFor = (view: { pending: boolean; empty: boolean }): Omit<GateInput, 'planned' | 'denies'> => ({
+    approvalPending: view.pending,
+    approvalText: approvalWaitText(cfg.webViewer, view.empty),
     ...(target !== undefined ? { target } : {}),
     ...(builderDir !== undefined ? { builderDir } : {}),
     ...(builderRealDir !== undefined ? { builderRealDir } : {}),
@@ -620,25 +638,42 @@ async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolea
     enforceSession: session,
     toolRegistered: stored.name !== null,
     toolOffered: stored.offered,
-  }
-  // Fast path: within a turn `planned` only goes false to true, so a snapshot that allows with no
-  // denies counted is final and needs no write. Any other snapshot goes through the transition.
-  const early = transition({ ...taskNow, denies: 0 }, input)
-  if (early.decision.kind === 'allow') return early.decision
-  // The decision and the deny count come from one transition on the value the write is checked
-  // against. `update` reruns the reducer when its write misses ifVersion, so `out` is reassigned on
-  // every attempt and only the attempt that landed is acted on. Toasts fire after update resolves.
-  let out: GateTransition | undefined
-  await update($, task, cur => {
-    out = transition(cur, input)
-
-    return out.next
   })
-  if (out === undefined) {
-    debugLog($, `todo-list: gate reducer did not run, allowing ${tool}`)
+  // The approval state comes from the plan atom, not the task atom the decision is written to, so it
+  // is read last, right before the decision, and once more after it: a plan call that made a draft in
+  // between would otherwise let this call run under the earlier approval. A decision is final when the
+  // second read agrees with the first (or after MAX_GATE_REDOS redos); a change after that orders this
+  // call before the plan call.
+  let view = await approvalView($)
+  let input = inputFor(view)
+  let out: GateTransition | undefined
+  for (let attempt = 0; ; attempt += 1) {
+    // Fast path: within a turn `planned` only goes false to true, so a snapshot that allows with no
+    // denies counted is final and needs no write. Any other snapshot goes through the transition.
+    const early = transition({ ...taskNow, denies: 0 }, input)
+    // The cast keeps `out` typed as unset-or-set: the reducer below assigns it from a closure.
+    out = undefined as GateTransition | undefined
+    if (early.decision.kind !== 'allow') {
+      // The decision and the deny count come from one transition on the value the write is checked
+      // against. `update` reruns the reducer when its write misses ifVersion, so `out` is reassigned on
+      // every attempt and only the attempt that landed is acted on. Toasts fire after update resolves.
+      await update($, task, cur => {
+        out = transition(cur, input)
 
-    return { kind: 'allow' }
+        return out.next
+      })
+      if (out === undefined) {
+        debugLog($, `todo-list: gate reducer did not run, allowing ${tool}`)
+
+        return { kind: 'allow' }
+      }
+    }
+    const after = await approvalView($)
+    if (after.pending === view.pending || attempt >= MAX_GATE_REDOS) break
+    view = after
+    input = inputFor(view)
   }
+  if (out === undefined) return { kind: 'allow' }
   if (out.toast === 'deny') {
     const waiting = out.decision.kind === 'deny' && out.decision.approval === true
     const files = out.decision.kind === 'deny' && out.decision.files === true
@@ -647,7 +682,7 @@ async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolea
       files
         ? `Blocked ${tool}: the workflow builder's files are not for tools to write.`
         : waiting
-          ? current.nodes.length === 0
+          ? view.empty
             ? `Blocked ${tool}: the plan is empty and waits for you. /todo clear drops it.`
             : `Blocked ${tool}: waiting for your approval of the plan. ${cfg.webViewer ? '/todo web opens it.' : '/todo approve approves it.'}`
           : `Blocked ${tool}: no plan yet. /todo off turns this off.`,
@@ -917,6 +952,21 @@ async function drainInbox($: EngineInterface): Promise<void> {
   await flushAck($, snap.dir, snap.sessionId)
   const path = inboxPath(snap.dir, snap.sessionId)
   if (path === undefined || !(await $.fs.exists(path))) return
+  // The viewer stops appending near MAX_INBOX_FILE_BYTES; a bigger file is not the viewer's, and reading it
+  // every poll would cost memory and time. A failed stat reads the file as before.
+  const size = (await $.fs.stat(path).catch(() => undefined))?.size
+  if (size !== undefined && size > MAX_INBOX_FILE_BYTES) {
+    let first = false
+    await update($, inbox, cur => {
+      first = !cur.oversizeLogged
+
+      return first ? { ...cur, oversizeLogged: true } : cur
+    })
+    if (first) debugLog($, `todo-list: inbox file is ${size} bytes, over ${MAX_INBOX_FILE_BYTES}; not read`)
+
+    return
+  }
+  if ((await read($, inbox)).oversizeLogged) await update($, inbox, cur => ({ ...cur, oversizeLogged: false }))
   const batches = pickNew(parseInbox(String(await $.fs.read(path))), (await read($, inbox)).lastAppliedSeq)
   for (const batch of batches) await applyInboxBatch($, snap.dir, snap.sessionId, batch)
 }
@@ -1116,10 +1166,9 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // Load the colour saved by `/todo color`. A store error or a bad value keeps the default.
     await loadSavedAccent($)
-    await guard($, 'settings', undefined, async () => {
-      await syncSettings($, current)
-      await update($, interactive, () => e.isInteractive)
-    })
+    // Its own guard and first: a failing syncSettings must not leave a headless run on the interactive default.
+    await guard($, 'interactive', undefined, () => update($, interactive, () => e.isInteractive))
+    await guard($, 'settings', undefined, () => syncSettings($, current))
     await guard($, 'session.start', undefined, async () => {
       try {
         const registered = await $.tool.register({
@@ -1451,7 +1500,7 @@ export const register: Register = (on, options) => {
             columns: e.viewport.columns,
             rows: e.viewport.rows,
             placement: e.props.placement,
-            wantRows: paneRows(p, a, webViewer ? FOOTER_ROWS : 0),
+            wantRows: paneRows(p, a, footerRows),
           }
           const prev = await read($, paneFit)
           if (needsRefit(prev, fit)) {

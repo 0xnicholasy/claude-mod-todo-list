@@ -27,8 +27,8 @@ const planOf = (statuses: Array<'pending' | 'completed'>): Plan => {
 
 test('blocked tools are denied with no plan', () => {
   for (const tool of ['Edit', 'Bash', 'Agent']) expect(decideGate({ ...base, tool }).kind).toBe('deny')
-  expect(BLOCKED_TOOLS.size).toBe(11)
-  for (const tool of ['Edit', 'Write', 'NotebookEdit', 'Bash', 'Agent', 'Workflow', 'CronCreate', 'CronDelete', 'EnterWorktree', 'ExitWorktree', 'RemoteTrigger']) {
+  expect(BLOCKED_TOOLS.size).toBe(14)
+  for (const tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'Monitor', 'PowerShell', 'Agent', 'Workflow', 'CronCreate', 'CronDelete', 'EnterWorktree', 'ExitWorktree', 'RemoteTrigger']) {
     expect(BLOCKED_TOOLS.has(tool)).toBe(true)
   }
 })
@@ -161,7 +161,7 @@ test('planContext is undefined for an empty plan and lists the plan otherwise', 
 
 test('while the plan waits for approval, blocked tools and subagent spawns are denied and the plan tool and reads are not', () => {
   const waiting = { ...base, approvalPending: true, planned: true }
-  for (const tool of ['Edit', 'Write', 'Bash', 'Agent', 'Task']) {
+  for (const tool of ['Edit', 'Write', 'MultiEdit', 'Bash', 'Monitor', 'PowerShell', 'Agent', 'Task']) {
     expect(decideGate({ ...waiting, tool })).toMatchObject({ kind: 'deny', approval: true })
   }
   expect(decideGate({ ...waiting, tool: 'Read' }).kind).toBe('allow')

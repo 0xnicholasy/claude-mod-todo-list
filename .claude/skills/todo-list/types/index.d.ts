@@ -127,6 +127,7 @@ declare module 'claude-code' {
         started: number
         busy: number
         pendingAck: string | null
+        oversizeLogged: boolean
       }
       builderOpened: boolean
       dropShown: boolean
