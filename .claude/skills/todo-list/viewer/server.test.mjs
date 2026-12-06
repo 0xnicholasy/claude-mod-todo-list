@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
 import {
+  ABANDON_AFTER_MS,
   CODE_TTL_MS,
   DELETE_AFTER_MS,
   dirHashOf,
@@ -20,6 +21,7 @@ import {
   readInfo,
   readEndedSnapshot,
   readSessions,
+  removeAbandonedSession,
   removeEndedSession,
   sanitizeSnapshot,
   SECURITY_HEADERS,
@@ -130,9 +132,11 @@ test('anything older than a day is hidden and an ended session older than a week
   const oldEnded = record('oldEnded', { ended: true, updatedAt: NOW - HIDE_AFTER_MS - 1 })
   const ancient = record('ancient', { ended: true, updatedAt: NOW - DELETE_AFTER_MS - 1 })
   const idle = record('idle', { updatedAt: NOW - DELETE_AFTER_MS - 1 })
-  const { show, remove } = filterSessions([record('now'), old, oldEnded, ancient, idle], NOW)
+  const quietMonth = record('quietMonth', { updatedAt: NOW - ABANDON_AFTER_MS })
+  const abandoned = record('abandoned', { updatedAt: NOW - ABANDON_AFTER_MS - 1 })
+  const { show, remove } = filterSessions([record('now'), old, oldEnded, ancient, idle, quietMonth, abandoned], NOW)
   assert.deepEqual(show.map(r => r.sessionId), ['now'])
-  assert.deepEqual(remove.map(r => r.sessionId), ['ancient'])
+  assert.deepEqual(remove.map(r => r.sessionId), ['ancient', 'abandoned'])
 })
 
 test('readSessions skips junk, wrong versions and oversize files, and deletes week-old ended files with their inbox and ack', () => {
@@ -146,9 +150,14 @@ test('readSessions skips junk, wrong versions and oversize files, and deletes we
   fs.writeFileSync(path.join(scratch, 'old.ack.json'), JSON.stringify({ seq: 1, results: [] }))
   fs.writeFileSync(path.join(scratch, 'idle.json'), JSON.stringify(record('idle', { updatedAt: NOW - DELETE_AFTER_MS - 1 })))
   fs.writeFileSync(path.join(scratch, 'idle.inbox.jsonl'), '{}\n')
+  fs.writeFileSync(path.join(scratch, 'crashed.json'), JSON.stringify(record('crashed', { updatedAt: NOW - ABANDON_AFTER_MS - 1 })))
+  fs.writeFileSync(path.join(scratch, 'crashed.inbox.jsonl'), '{}\n')
+  fs.writeFileSync(path.join(scratch, 'crashed.ack.json'), JSON.stringify({ seq: 1, results: [] }))
   fs.writeFileSync(path.join(scratch, 'note.txt'), 'ignore me')
   assert.deepEqual(readSessions(scratch, NOW).map(r => r.sessionId), ['ok'])
-  for (const name of ['old.json', 'old.inbox.jsonl', 'old.ack.json']) assert.equal(fs.existsSync(path.join(scratch, name)), false, name)
+  for (const name of ['old.json', 'old.inbox.jsonl', 'old.ack.json', 'crashed.json', 'crashed.inbox.jsonl', 'crashed.ack.json']) {
+    assert.equal(fs.existsSync(path.join(scratch, name)), false, name)
+  }
   for (const name of ['idle.json', 'idle.inbox.jsonl']) assert.equal(fs.existsSync(path.join(scratch, name)), true, name)
   assert.equal(fs.existsSync(path.join(scratch, 'big.json')), true)
   fs.rmSync(scratch, { recursive: true, force: true })
@@ -816,4 +825,20 @@ test('remove and clear-ended survive a resume between the check and the unlink',
     await seam.close()
     for (const id of ['rc2', 'rc3']) for (const file of filesOf(id)) fs.rmSync(file, { force: true })
   }
+})
+
+test('removeAbandonedSession deletes a silent never-ended session but spares one that wrote since the check', () => {
+  const stale = NOW - ABANDON_AFTER_MS - 1
+  writeSession('ab1', { updatedAt: stale })
+  // The caller saw a month of silence; by the final read the mod has written a fresh snapshot.
+  const woke = (d, id) => {
+    fs.writeFileSync(filesOf(id)[0], JSON.stringify(record2(id, { updatedAt: NOW })))
+
+    return readEndedSnapshot(d, id)
+  }
+  assert.equal(removeAbandonedSession(dir, 'ab1', NOW, woke), false)
+  for (const file of filesOf('ab1')) assert.equal(fs.existsSync(file), true, file)
+  fs.writeFileSync(filesOf('ab1')[0], JSON.stringify(record2('ab1', { updatedAt: stale })))
+  assert.equal(removeAbandonedSession(dir, 'ab1', NOW), true)
+  for (const file of filesOf('ab1')) assert.equal(fs.existsSync(file), false, file)
 })

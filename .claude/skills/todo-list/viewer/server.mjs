@@ -27,6 +27,7 @@ export const MAX_FILE_BYTES = 512 * 1024
 export const INACTIVE_AFTER_MS = 6 * 60 * 60 * 1000
 export const HIDE_AFTER_MS = 24 * 60 * 60 * 1000
 export const DELETE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
+export const ABANDON_AFTER_MS = 30 * 24 * 60 * 60 * 1000
 export const IDLE_EXIT_MS = 30 * 60 * 1000
 export const MAX_CLIENTS = 20
 export const DEFAULT_ACCENT = '#d97757'
@@ -211,13 +212,16 @@ export const stateOf = (record, now) => {
 }
 
 // Splits records into what to show (with `state`) and what to delete. By age of updatedAt: anything is
-// hidden after a day, but only an ended session is deleted, after a week. A live one that went quiet is kept.
+// hidden after a day; an ended session is deleted after a week. A session that never ended is kept for 30
+// days, since an idle live one and a crashed one look the same, then deleted as abandoned.
+export const isAbandoned = (record, now) => now - record.updatedAt > ABANDON_AFTER_MS
+
 export const filterSessions = (records, now) => {
   const show = []
   const remove = []
   for (const record of records) {
     const age = now - record.updatedAt
-    if (age > DELETE_AFTER_MS && record.ended === true) remove.push(record)
+    if ((age > DELETE_AFTER_MS && record.ended === true) || isAbandoned(record, now)) remove.push(record)
     else if (age <= HIDE_AFTER_MS) show.push({ ...record, state: stateOf(record, now) })
   }
 
@@ -376,8 +380,11 @@ export const createSessionStore = dir => {
       }
       const { show, remove } = filterSessions(parsed.map(entry => entry.record), now)
       if (remove.length > 0) {
-        // removeEndedSession re-reads the snapshot, so a session resumed since the parse is spared.
-        for (const record of remove) removeEndedSession(dir, record.sessionId)
+        // Both removers re-read the snapshot, so a session resumed or written since the parse is spared.
+        for (const record of remove) {
+          if (record.ended === true) removeEndedSession(dir, record.sessionId)
+          else removeAbandonedSession(dir, record.sessionId, now)
+        }
         cachedSignature = null
       }
 
@@ -450,9 +457,7 @@ export const readEndedSnapshot = (dir, id) => {
 // the re-read and the first unlink (microseconds) loses its snapshot until the mod writes it again.
 // The edit counter is kept: should the session be resumed while this server
 // runs, its seq keeps rising past what the mod applied. `read` is injectable for tests.
-export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
-  const session = read(dir, id)
-  if (session === null || session.sessionId !== id || session.ended !== true) return false
+const unlinkSession = (dir, id) => {
   for (const file of [path.join(dir, `${id}.json`), inboxFile(dir, id), ackFile(dir, id)]) {
     try {
       fs.unlinkSync(file)
@@ -460,6 +465,23 @@ export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
       // Already gone.
     }
   }
+}
+
+export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
+  const session = read(dir, id)
+  if (session === null || session.sessionId !== id || session.ended !== true) return false
+  unlinkSession(dir, id)
+
+  return true
+}
+
+// Deletes a session that never ended and has not written for ABANDON_AFTER_MS (a crash or a killed
+// terminal), with its inbox and ack files, and returns true. Like removeEndedSession it re-reads the
+// snapshot first: a session that wrote since the caller's check is spared and false is returned.
+export const removeAbandonedSession = (dir, id, now, read = readEndedSnapshot) => {
+  const session = read(dir, id)
+  if (session === null || session.sessionId !== id || !isAbandoned(session, now)) return false
+  unlinkSession(dir, id)
 
   return true
 }
