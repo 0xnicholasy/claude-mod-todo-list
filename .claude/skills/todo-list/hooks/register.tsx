@@ -1437,8 +1437,10 @@ export const register: Register = (on, options) => {
         const bodyRows = e.props.scroll?.bodyRows ?? 0
         // bodyColumns is the room inside the pane frame; the viewport is the whole terminal.
         const width = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
+        // Hotkeys press only while the pane holds focus, so only then does the footer draw them.
+        const focused = e.props.isFocused
         const address = await read($, viewerAddress)
-        const footer = footerModel({ webViewer, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows })
+        const footer = footerModel({ webViewer, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows, focused })
         // The footer's row comes out of the tree's budget, never out of the current step.
         const footerRows = footer === null ? 0 : FOOTER_ROWS
         const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
@@ -1486,7 +1488,7 @@ export const register: Register = (on, options) => {
                 <Button
                   key="viewer-open"
                   hotkey={OPEN_HOTKEY}
-                  plain
+                  plain={focused || undefined}
                   label={OPEN_LABEL}
                   onPress={() => void guard($, 'viewer open', undefined, () => pressOpen($))}
                 />
@@ -1495,7 +1497,7 @@ export const register: Register = (on, options) => {
                   <Button
                     key="viewer-copy"
                     hotkey={COPY_HOTKEY}
-                    plain
+                    plain={focused || undefined}
                     label={COPY_LABEL}
                     onPress={press => void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))}
                   />

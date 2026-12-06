@@ -1581,14 +1581,14 @@ test('/todo web says Node.js is missing only when both runtimes are missing', as
 })
 
 // Mounts the pane on the terminal, so a test can find the footer's elements and press them.
-const mountPane = ($: Engine, bodyRows = 20, view: { agentId?: string } = {}) =>
+const mountPane = ($: Engine, bodyRows = 20, view: { agentId?: string } = {}, isFocused = false) =>
   $.ui.mount({
     plugin: 'todo-list',
     surface: 'terminal',
     component: 'Pane',
     requestId: 'todo',
     viewport: { columns: 100, rows: 40 },
-    props: { title: 'Plan', isFocused: false, bodyColumns: 80, placement: 'inline', scroll: { offset: 0, bodyRows }, view },
+    props: { title: 'Plan', isFocused, bodyColumns: 80, placement: 'inline', scroll: { offset: 0, bodyRows }, view },
   })
 
 // Records what the footer's presses copy and toast.
@@ -1726,4 +1726,33 @@ test('a failing snapshot write leaves the status line and the gate working', asy
   expect(logs.some(l => l.includes('snapshot threw'))).toBe(true)
   const allowed = await $.tool.call({ tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' })
   expect(allowed.deny).toBeUndefined()
+})
+
+test('the pane footer draws its hotkeys only while the pane is focused', async ($, on) => {
+  setup(on)
+  await $.tool.call(SET)
+  // A hotkey presses only while the pane holds focus, so an unfocused footer draws plain-less
+  // buttons (`[ Open ]`) and a focused one draws `w: Open`. The hotkey prop stays on both.
+  const focused = await mountPane($, 20, {}, true)
+  const open = await focused.find({ key: 'viewer-open' })
+  expect(open?.props.plain).toBe(true)
+  expect(open?.props.hotkey).toBe('w')
+  await focused.unmount()
+  const unfocused = await mountPane($, 20, {}, false)
+  const idle = await unfocused.find({ key: 'viewer-open' })
+  expect(idle?.props.plain).toBeUndefined()
+  expect(idle?.props.hotkey).toBe('w')
+})
+
+test('the unfocused footer Open button still presses, as a click does', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  recordPress(on)
+  const ui = await mountPane($, 20, {}, false)
+  await ui.press({ key: 'viewer-open' })
+  expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
+  // The port is known now, so Copy is drawn too, bordered and keyless while unfocused.
+  const copy = await ui.find({ key: 'viewer-copy' })
+  expect(copy?.props.plain).toBeUndefined()
 })

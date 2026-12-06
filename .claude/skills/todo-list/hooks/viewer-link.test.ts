@@ -2,9 +2,10 @@ import { expect, test } from 'claude-code/testing'
 import { footerModel, portOf } from './viewer-link'
 
 const CODE = 'abcdefghij0123456789_-ABCDEF'
-const ON = { webViewer: true, agentView: false, port: 47390, width: 80, bodyRows: 20 }
+const ON = { webViewer: true, agentView: false, port: 47390, width: 80, bodyRows: 20, focused: true }
 // The drawn row at full width, written out by hand so the test does not share the model's arithmetic.
 const FULL_ROW = 'Web 127.0.0.1:47390  w: Open  c: Copy link'
+const FULL_ROW_UNFOCUSED = 'Web 127.0.0.1:47390  [ Open ]  [ Copy link ]'
 
 test('portOf reads the port of a valid login URL and rejects the rest', () => {
   expect(portOf(`http://127.0.0.1:47390/?c=${CODE}`)).toBe(47390)
@@ -39,4 +40,29 @@ test('footerModel fits the drawn row to the width: the address shortens, then Co
   // 'Web w: Open' is 11 columns, the narrowest footer.
   expect(footerModel({ ...ON, width: 11 })).toEqual({ address: undefined, showCopy: false })
   expect(footerModel({ ...ON, width: 10 })).toBeNull()
+})
+
+test('footerModel sizes the unfocused row for bordered buttons, which draw 4 wider than their label', () => {
+  const off = { ...ON, focused: false }
+  expect(footerModel({ ...off, width: FULL_ROW_UNFOCUSED.length })).toEqual({ address: '127.0.0.1:47390', showCopy: true })
+  expect(footerModel({ ...off, width: FULL_ROW_UNFOCUSED.length - 1 })).toEqual({ address: '127.0.0.1:473…', showCopy: true })
+  // `Web [ Open ]` is 12 wide; Copy needs 2 + 9 + 4 = 15 more.
+  expect(footerModel({ ...off, port: null, width: 12 })).toEqual({ address: undefined, showCopy: false })
+  expect(footerModel({ ...off, port: null, width: 11 })).toBeNull()
+  expect(footerModel({ ...off, width: 26 })?.showCopy).toBe(false)
+  expect(footerModel({ ...off, width: 27 })?.showCopy).toBe(true)
+})
+
+test('footerModel parts always fit the width in both modes', () => {
+  const drawn = (m: { address: string | undefined; showCopy: boolean }, focused: boolean): number =>
+    'Web '.length +
+    (m.address === undefined ? 0 : m.address.length + 2) +
+    (focused ? 'w: Open'.length : '[ Open ]'.length) +
+    (m.showCopy ? 2 + (focused ? 'c: Copy link'.length : '[ Copy link ]'.length) : 0)
+  for (const focused of [true, false]) {
+    for (let width = 1; width <= 80; width++) {
+      const m = footerModel({ ...ON, width, focused })
+      if (m !== null) expect(drawn(m, focused)).toBeLessThanOrEqual(width)
+    }
+  }
 })

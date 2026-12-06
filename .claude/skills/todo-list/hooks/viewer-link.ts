@@ -1,5 +1,10 @@
-// The web viewer footer of the Plan pane: `Web 127.0.0.1:<port>  w: Open  c: Copy link`. Pure logic
-// only: the pane never draws a login URL (`?c=<code>` works once and for 120 seconds), so it keeps
+// The web viewer footer of the Plan pane, one row: `Web 127.0.0.1:<port>  <Open>  <Copy link>`.
+// A Button hotkey presses only while the pane holds focus (ctrl+x tab, a click), never from the
+// composer. So the footer draws two forms, and footerModel sizes the row for the one in use:
+// - focused: plain buttons that advertise their keys, `w: Open  c: Copy link`;
+// - unfocused: bordered buttons with no key, `[ Open ]  [ Copy link ]`, still clickable, so the
+//   row never promises a key that does nothing from the prompt.
+// Pure logic only: the pane never draws a login URL (`?c=<code>` works once and for 120 seconds), so it keeps
 // just the port of the last launch. The address is plain text, not a Link: a terminal without OSC 8
 // draws a Link's URL after its text, which would push the footer onto a second row.
 
@@ -32,9 +37,11 @@ const MIN_ADDRESS = 6
 const MIN_BODY_ROWS = 3
 
 // A plain Button with a hotkey draws as `<hotkey>: <label>` (ButtonProps.plain in the vendored d.ts).
-const buttonWidth = (hotkey: string, label: string): number => hotkey.length + 2 + label.length
-const OPEN_WIDTH = buttonWidth(OPEN_HOTKEY, OPEN_LABEL)
-const COPY_WIDTH = GAP.length + buttonWidth(COPY_HOTKEY, COPY_LABEL)
+// Focused: the plain button draws `w: Open`. Unfocused: the bordered button draws `[ Open ]`.
+const plainWidth = (hotkey: string, label: string): number => hotkey.length + 2 + label.length
+const boxedWidth = (label: string): number => label.length + 4
+const openWidth = (focused: boolean): number => (focused ? plainWidth(OPEN_HOTKEY, OPEN_LABEL) : boxedWidth(OPEN_LABEL))
+const copyWidth = (focused: boolean): number => GAP.length + (focused ? plainWidth(COPY_HOTKEY, COPY_LABEL) : boxedWidth(COPY_LABEL))
 
 // The port of a login URL as `viewerUrl` accepts it, else undefined.
 export const portOf = (url: string): number | undefined => {
@@ -56,14 +63,15 @@ export const footerModel = (input: {
   port: number | null
   width: number
   bodyRows: number
+  focused: boolean
 }): FooterModel | null => {
   if (!input.webViewer || input.agentView) return null
   if (input.bodyRows > 0 && input.bodyRows < MIN_BODY_ROWS) return null
-  const base = WEB_PREFIX.length + OPEN_WIDTH
+  const base = WEB_PREFIX.length + openWidth(input.focused)
   if (input.width < base) return null
   if (input.port === null) return { address: undefined, showCopy: false }
-  const showCopy = input.width >= base + COPY_WIDTH
-  const room = input.width - base - (showCopy ? COPY_WIDTH : 0) - GAP.length
+  const showCopy = input.width >= base + copyWidth(input.focused)
+  const room = input.width - base - (showCopy ? copyWidth(input.focused) : 0) - GAP.length
   const full = `127.0.0.1:${input.port}`
   const address = room >= full.length ? full : room >= MIN_ADDRESS ? `${full.slice(0, room - 1)}…` : undefined
 
