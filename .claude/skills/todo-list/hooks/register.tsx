@@ -30,7 +30,7 @@ import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
-import { COPIED_TEXT, copyFailedText, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
+import { chordAction, COPIED_TEXT, copyFailedText, COPY_CHORD, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_CHORD, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
 // D4: the registered name is `mcp__<plugin>__<name>`, confirmed by the T01 spike (Q1).
@@ -1487,8 +1487,12 @@ export const register: Register = (on, options) => {
         const bodyRows = e.props.scroll?.bodyRows ?? 0
         // bodyColumns is the room inside the pane frame; the viewport is the whole terminal.
         const width = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
-        // Hotkeys press only while the pane holds focus, so only then does the footer draw them.
+        // Hotkeys press only while the pane holds focus; from the prompt the chords do. The footer
+        // names whichever works where the keyboard is.
         const focused = e.props.isFocused
+        const openPress = (): void => void guard($, 'viewer open', undefined, () => pressOpen($))
+        const copyPress = (press: { surface: RenderSurface }): void =>
+          void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))
         const address = await read($, viewerAddress)
         const footer = footerModel({ webViewer, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows, focused })
         // The footer's row comes out of the tree's budget, never out of the current step.
@@ -1535,23 +1539,24 @@ export const register: Register = (on, options) => {
               <Box key="viewer-footer">
                 <Text dimColor>{WEB_PREFIX}</Text>
                 {footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
-                <Button
-                  key="viewer-open"
-                  hotkey={OPEN_HOTKEY}
-                  plain={focused || undefined}
-                  label={OPEN_LABEL}
-                  onPress={() => void guard($, 'viewer open', undefined, () => pressOpen($))}
-                />
-                {footer.showCopy && <Text>{GAP}</Text>}
-                {footer.showCopy && (
-                  <Button
-                    key="viewer-copy"
-                    hotkey={COPY_HOTKEY}
-                    plain={focused || undefined}
-                    label={COPY_LABEL}
-                    onPress={press => void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))}
-                  />
+                {focused ? (
+                  <Button key="viewer-open" hotkey={OPEN_HOTKEY} plain label={OPEN_LABEL} onPress={openPress} />
+                ) : (
+                  <Button key="viewer-open" plain label={OPEN_LABEL} onPress={openPress}>
+                    <Text color={accent}>{OPEN_CHORD}</Text>
+                    <Text>{`: ${OPEN_LABEL}`}</Text>
+                  </Button>
                 )}
+                {footer.showCopy && <Text>{GAP}</Text>}
+                {footer.showCopy &&
+                  (focused ? (
+                    <Button key="viewer-copy" hotkey={COPY_HOTKEY} plain label={COPY_LABEL} onPress={copyPress} />
+                  ) : (
+                    <Button key="viewer-copy" plain label={COPY_LABEL} onPress={copyPress}>
+                      <Text color={accent}>{COPY_CHORD}</Text>
+                      <Text>{`: ${COPY_LABEL}`}</Text>
+                    </Button>
+                  ))}
               </Box>
             )}
           </Box>
@@ -1559,4 +1564,15 @@ export const register: Register = (on, options) => {
       },
     ),
   )
+
+  // A pane hotkey never fires from the prompt, so there the footer's two actions answer the chords
+  // `ctrl+x w` and `ctrl+x c` instead. Returning `{}` without `next` takes the key. A matched key
+  // holds the prompt until the hook settles (50 ms at most), so the work runs unawaited, as a press does.
+  on('ui.key', { component: 'Prompt', key: ['ctrl+x w', 'ctrl+x c'] }, async ($, e, next) => {
+    const action = chordAction(e.key)
+    if (action === undefined || !webViewer) return next(e)
+    if (action === 'open') void guard($, 'viewer open chord', undefined, () => pressOpen($))
+    else void guard($, 'viewer copy chord', undefined, () => pressCopy($, 'terminal'))
+    return {}
+  })
 }

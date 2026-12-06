@@ -1,9 +1,11 @@
 // The web viewer footer of the Plan pane, one row: `Web 127.0.0.1:<port>  <Open>  <Copy link>`.
 // A Button hotkey presses only while the pane holds focus (ctrl+x tab, a click), never from the
-// composer. So the footer draws two forms, and footerModel sizes the row for the one in use:
-// - focused: plain buttons that advertise their keys, `w: Open  c: Copy link`;
-// - unfocused: bordered buttons with no key, `[ Open ]  [ Copy link ]`, still clickable, so the
-//   row never promises a key that does nothing from the prompt.
+// composer, so the prompt gets its own keys: the unbound chords `ctrl+x w` and `ctrl+x c`, taken by
+// a `ui.key` hook. The footer always names the key that works from where the keyboard is, and
+// footerModel sizes the row for the form in use:
+// - focused: `w: Open  c: Copy link`;
+// - unfocused: `ctrl+x w: Open  ctrl+x c: Copy link`.
+// Both forms are plain buttons, so a click presses them too.
 // Pure logic only: the pane never draws a login URL (`?c=<code>` works once and for 120 seconds), so it keeps
 // just the port of the last launch. The address is plain text, not a Link: a terminal without OSC 8
 // draws a Link's URL after its text, which would push the footer onto a second row.
@@ -15,6 +17,16 @@ export const OPEN_HOTKEY = 'w'
 export const OPEN_LABEL = 'Open'
 export const COPY_HOTKEY = 'c'
 export const COPY_LABEL = 'Copy link'
+// The prompt chords: `ctrl+x` starts bound chords, so a chord ending in an unbound letter reaches a
+// `ui.key` hook spelled whole and never types into the prompt.
+export const OPEN_CHORD = `ctrl+x ${OPEN_HOTKEY}`
+export const COPY_CHORD = `ctrl+x ${COPY_HOTKEY}`
+export const PROMPT_CHORDS = [OPEN_CHORD, COPY_CHORD] as const
+export type ViewerAction = 'open' | 'copy'
+export const chordAction = (key: string): ViewerAction | undefined =>
+  key === OPEN_CHORD ? 'open' : key === COPY_CHORD ? 'copy' : undefined
+// The key a footer button names: the hotkey inside the focused pane, the chord from the prompt.
+export const keyLabel = (hotkey: string, focused: boolean): string => (focused ? hotkey : `ctrl+x ${hotkey}`)
 export const COPIED_TEXT = 'Login link copied; it works once, within 2 minutes.'
 // The keys work only while the pane has focus and Copy is dropped on a narrow pane, so the text names the
 // command that always works.
@@ -40,10 +52,10 @@ const MIN_BODY_ROWS = 3
 
 // A plain Button with a hotkey draws as `<hotkey>: <label>` (ButtonProps.plain in the vendored d.ts).
 // Focused: the plain button draws `w: Open`. Unfocused: the bordered button draws `[ Open ]`.
-const plainWidth = (hotkey: string, label: string): number => hotkey.length + 2 + label.length
-const boxedWidth = (label: string): number => label.length + 4
-const openWidth = (focused: boolean): number => (focused ? plainWidth(OPEN_HOTKEY, OPEN_LABEL) : boxedWidth(OPEN_LABEL))
-const copyWidth = (focused: boolean): number => GAP.length + (focused ? plainWidth(COPY_HOTKEY, COPY_LABEL) : boxedWidth(COPY_LABEL))
+// `<key>: <label>`, as a plain button draws it.
+const plainWidth = (key: string, label: string): number => key.length + 2 + label.length
+const openWidth = (focused: boolean): number => plainWidth(keyLabel(OPEN_HOTKEY, focused), OPEN_LABEL)
+const copyWidth = (focused: boolean): number => GAP.length + plainWidth(keyLabel(COPY_HOTKEY, focused), COPY_LABEL)
 
 // The port of a login URL as `viewerUrl` accepts it, else undefined.
 export const portOf = (url: string): number | undefined => {
