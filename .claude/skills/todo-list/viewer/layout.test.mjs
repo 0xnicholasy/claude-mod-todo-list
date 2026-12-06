@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dropTargetAt, layoutPlan, MAX_BOX_WIDTH, ownerLabelOf, wrapText } from './layout.mjs'
+import { dropTargetAt, layoutPlan, MAX_BOX_WIDTH, ownerLabelOf, wheelAction, wrapText } from './layout.mjs'
 
 const measure = text => text.length * 7
 const node = (id, parentId, title, extra = {}) => ({ id, parentId, title, status: 'pending', ...extra })
@@ -122,4 +122,24 @@ test('a drop point picks the nearest gap, never inside the dragged step, and not
   const own = dropTargetAt(layout, nodes, '2', inner.x + inner.w / 2, inner.y + inner.h + 6)
   assert.notEqual(own?.parentId, '2')
   assert.equal(dropTargetAt(layout, nodes, '1', 5000, 5000), null)
+})
+
+test('a sideways wheel pans the canvas, a vertical wheel or a pinch zooms', () => {
+  const wheel = extra => wheelAction({ deltaX: 0, deltaY: 0, deltaMode: 0, shiftKey: false, ctrlKey: false, ...extra })
+  // Horizontal wheel or trackpad swipe to the right moves the content left.
+  assert.deepEqual(wheel({ deltaX: 40, deltaY: 3 }), { kind: 'pan', dx: -40 })
+  // Shift with a plain wheel: macOS reports deltaX, other systems keep deltaY.
+  assert.deepEqual(wheel({ deltaX: 100, shiftKey: true }), { kind: 'pan', dx: -100 })
+  assert.deepEqual(wheel({ deltaY: 100, shiftKey: true }), { kind: 'pan', dx: -100 })
+  // Firefox mouse wheels report lines.
+  assert.deepEqual(wheel({ deltaY: 3, deltaMode: 1, shiftKey: true }), { kind: 'pan', dx: -48 })
+  const zoomOut = wheel({ deltaY: 100 })
+  assert.equal(zoomOut.kind, 'zoom')
+  assert.ok(zoomOut.factor < 1)
+  // Zoom keeps the raw delta, so a Firefox line tick zooms as gently as it did before panning existed.
+  assert.equal(wheel({ deltaY: 3, deltaMode: 1 }).factor, Math.exp(-3 * 0.0015))
+  assert.deepEqual(wheel({}), { kind: 'none' })
+  const pinch = wheel({ deltaX: 5, deltaY: -10, ctrlKey: true })
+  assert.equal(pinch.kind, 'zoom')
+  assert.ok(pinch.factor > 1)
 })

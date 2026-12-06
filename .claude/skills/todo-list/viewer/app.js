@@ -11,7 +11,7 @@ import('/chain-layout.mjs')
     render()
   })
   .catch(() => {})
-import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate } from '/layout.mjs'
+import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
 import {
   addAfterOp,
   addChildOp,
@@ -1173,7 +1173,16 @@ const attachInteraction = (view, layout) => {
   svgEl.addEventListener('wheel', event => {
     event.preventDefault()
     closeEditor(true)
-    zoomAt(event.clientX, event.clientY, Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)))
+    const action = wheelAction(event)
+    if (action.kind === 'none') return
+    if (action.kind === 'zoom') {
+      zoomAt(event.clientX, event.clientY, action.factor)
+
+      return
+    }
+    views.set(sessionId, { ...current(), x: current().x + action.dx })
+    touched.add(sessionId)
+    applyView(current())
   }, { passive: false })
   svgEl.addEventListener('pointerdown', event => {
     if (event.button !== 0 || event.target.closest('.actions')) return
@@ -1961,7 +1970,17 @@ const attachChainInteraction = (node, key) => {
   }
   node.addEventListener('wheel', event => {
     event.preventDefault()
-    zoomAt(event.clientX, event.clientY, Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)))
+    const action = wheelAction(event)
+    if (action.kind === 'none') return
+    if (action.kind === 'zoom') {
+      zoomAt(event.clientX, event.clientY, action.factor)
+
+      return
+    }
+    const v = chainViews.get(key)
+    chainViews.set(key, { ...v, x: v.x + action.dx })
+    chainTouched.add(key)
+    applyChainView(chainViews.get(key))
   }, { passive: false })
   node.addEventListener('pointerdown', event => {
     if (event.button !== 0) return
