@@ -1784,12 +1784,14 @@ const buildHelp = () => {
 
 const focusCanvas = () => (chainShown ? chartEl.querySelector('svg[tabindex]') : svgEl)?.focus({ preventScroll: true })
 
-// The new shortcuts. True when one acted (the browser's own action is then stopped). Never in a text
-// field, except Mod+K, which leaves it for the message field.
+const isComposing = event => event.isComposing || event.keyCode === 229
+
+// The new shortcuts. True when one acted (the browser's own action is then stopped). keys.shouldRun
+// decides whether the key may act: never in a text field, except Mod+K, which leaves it for the message field.
 const runShortcut = (event, inField) => {
-  if (keys === null || event.isComposing || event.keyCode === 229) return false
+  if (keys === null) return false
   const id = keys.matchShortcut(event, IS_MAC)
-  if (id === null || (inField && id !== 'composer')) return false
+  if (!keys.shouldRun(id, { inField: Boolean(inField), composing: isComposing(event), helpOpen: false })) return false
   const view = chart?.view
   const acted = () => {
     event.preventDefault()
@@ -1872,7 +1874,7 @@ const runShortcut = (event, inField) => {
 document.addEventListener('keydown', event => {
   // The help panel is modal: the plan behind it gets no keys, and ? closes it.
   if (helpOpen()) {
-    if (keys?.matchShortcut(event, IS_MAC) === 'help') {
+    if (keys?.shouldRun(keys.matchShortcut(event, IS_MAC), { inField: false, composing: isComposing(event), helpOpen: true })) {
       event.preventDefault()
       closeHelp()
     }
@@ -1993,6 +1995,15 @@ const chainActive = id => chainLayout !== null && (chainData.get(id)?.chains.len
 
 const listOf = value => (Array.isArray(value) ? value : [])
 
+// A chain's change key, stringified once per fetched chain: render runs on every event and must not
+// serialise the whole chain each time. A refetch parses new chain objects, so it gets new keys.
+const chainKeys = new WeakMap()
+const chainKeyOf = chain => {
+  if (!chainKeys.has(chain)) chainKeys.set(chain, JSON.stringify(chain))
+
+  return chainKeys.get(chain)
+}
+
 // Null unless the answer has the shape the page draws.
 const parseChains = text => {
   try {
@@ -2000,7 +2011,7 @@ const parseChains = text => {
     if (json === null || typeof json !== 'object' || !Array.isArray(json.chains)) return null
     const chains = json.chains.filter(chain => chain !== null && typeof chain === 'object' && typeof chain.slug === 'string' && Array.isArray(chain.todos))
 
-    return { text, branch: typeof json.branch === 'string' ? json.branch : null, chains }
+    return { text, branch: typeof json.branch === 'string' ? json.branch : null, chains, truncated: json.truncated === true }
   } catch {
     return null
   }
@@ -2090,7 +2101,7 @@ const chainTodoLabel = (chain, id) => {
 
 const updateChainHead = (view, data, chain, chainJson) => {
   const refs = headRefs
-  const key = `${view.sessionId}|${data.chains.map(item => item.slug).join(',')}|${chainJson}`
+  const key = `${view.sessionId}|${data.chains.map(item => item.slug).join(',')}|${data.truncated}|${chainJson}`
   if (key === chainHeadKey) return
   chainHeadKey = key
   const top = el('div', 'chain-top')
@@ -2118,6 +2129,7 @@ const updateChainHead = (view, data, chain, chainJson) => {
   meta.append(el('span', 'chain-slug', chain.slug))
   if (chain.branch || chain.base) meta.append(el('span', '', `${chain.branch || '?'} -> ${chain.base || '?'}`))
   if (chain.source?.label) meta.append(el('span', '', chain.source.label))
+  if (data.truncated) meta.append(el('span', '', 'Truncated: some chains are not shown'))
   const progress = chain.progress ?? { done: 0, skipped: 0, total: 0 }
   const total = Math.max(0, progress.total - progress.skipped)
   const line = el('div', 'chain-progress')
@@ -2408,7 +2420,7 @@ const renderChainInspector = () => {
   inspectorEl.hidden = false
   appEl.classList.add('with-inspector')
   const onTodo = todo ? sessionsOnTodo(chain, todo.id) : []
-  const key = `${view.sessionId}|${chain.slug}|${ui.selected}|${JSON.stringify(chain)}|${onTodo.map(sessionChoice).join(',')}`
+  const key = `${view.sessionId}|${chain.slug}|${ui.selected}|${chainKeyOf(chain)}|${onTodo.map(sessionChoice).join(',')}`
   if (key === chainInspectorKey) return
   chainInspectorKey = key
   const topBar = el('div', 'insp-bar')
@@ -2500,7 +2512,7 @@ const renderChain = view => {
   }
   updateHead(view)
   syncHeadMode(view)
-  const chainJson = JSON.stringify(chain)
+  const chainJson = chainKeyOf(chain)
   chainNow = { view, chain }
   updateChainHead(view, data, chain, chainJson)
   const key = `${id}|${chain.slug}|${chainJson}`

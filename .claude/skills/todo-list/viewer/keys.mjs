@@ -97,3 +97,12 @@ export const matchShortcut = (event, mac) => {
 
   return null
 }
+
+// Whether a matched shortcut may act. Nothing runs during IME composition; with the help dialog open only
+// `?` does (it closes the dialog); in a text field only Mod+K does, which leaves it for the message field.
+export const shouldRun = (id, { inField, composing, helpOpen }) => {
+  if (id === null || composing) return false
+  if (helpOpen) return id === 'help'
+
+  return !inField || id === 'composer'
+}

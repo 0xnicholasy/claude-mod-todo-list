@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { GROUPS, isMacPlatform, keyParts, matchShortcut, SHORTCUTS, shortcutText } from './keys.mjs'
+import { GROUPS, isMacPlatform, keyParts, matchShortcut, shortcutText, SHORTCUTS, shouldRun } from './keys.mjs'
 
 const press = (key, code, held = {}) => ({ key, code, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...held })
 
@@ -103,4 +103,17 @@ test('display strings split into keys, alternatives and tooltip text', () => {
   assert.equal(shortcutText('zoom-in', true), '⌘=')
   assert.equal(shortcutText('fit', false), 'Ctrl+0')
   assert.equal(shortcutText('nothing', true), '')
+})
+
+test('shouldRun blocks composition, limits a text field to Mod+K and the open help dialog to ?', () => {
+  const free = { inField: false, composing: false, helpOpen: false }
+  assert.equal(shouldRun(null, free), false)
+  assert.equal(shouldRun('zoom-in', free), true)
+  assert.equal(shouldRun('composer', { ...free, composing: true }), false)
+  assert.equal(shouldRun('zoom-in', { ...free, inField: true }), false)
+  assert.equal(shouldRun('help', { ...free, inField: true }), false)
+  assert.equal(shouldRun('composer', { ...free, inField: true }), true)
+  assert.equal(shouldRun('help', { ...free, helpOpen: true }), true)
+  assert.equal(shouldRun('composer', { ...free, helpOpen: true }), false)
+  assert.equal(shouldRun('zoom-in', { ...free, helpOpen: true }), false)
 })
