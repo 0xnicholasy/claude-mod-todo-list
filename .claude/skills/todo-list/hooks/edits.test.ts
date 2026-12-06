@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { commit } from './approval'
-import { ackText, applyBatch, changesCut, editNote, emptyAck, parseAck, parseInbox, pickNew, withResult } from './edits'
+import { ackText, applyBatch, changesCut, editNote, emptyAck, MAX_SEQ_JUMP, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { BatchOutcome, InboxBatch } from './edits'
 import { emptyPlan, setPlan } from './plan'
 import type { Plan } from './plan'
@@ -33,6 +33,12 @@ test('pickNew keeps only seq above the last applied, once each, oldest first', (
   const b = (seq: number): InboxBatch => batch([], seq)
   expect(pickNew([b(4), b(2), b(3), b(3), b(1)], 2).map(x => x.seq)).toEqual([3, 4])
   expect(pickNew([b(1), b(2)], 2)).toEqual([])
+})
+
+test('pickNew skips a forged seq far past the last applied, so later real batches still apply', () => {
+  const b = (seq: number): InboxBatch => batch([], seq)
+  expect(pickNew([b(1e300), b(3)], 2).map(x => x.seq)).toEqual([3])
+  expect(pickNew([b(2 + MAX_SEQ_JUMP), b(3 + MAX_SEQ_JUMP)], 2).map(x => x.seq)).toEqual([2 + MAX_SEQ_JUMP])
 })
 
 test('a batch applies add, update, move and remove as the user and bumps rev once', () => {

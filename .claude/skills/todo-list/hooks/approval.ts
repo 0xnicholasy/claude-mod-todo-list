@@ -44,19 +44,29 @@ const fullSig = (plan: Plan): string =>
 export const contentChanged = (prev: Plan, next: Plan): boolean => contentSig(prev) !== contentSig(next)
 
 // Whether `next` only adds steps to `prev`: every plan step of `prev` is still there with the same
-// content, and mirrored steps (compared by title) only gained. A step that became a group is compared
-// without its own how, done-when and owner, because a split moves those into its first sub-step.
+// content, and mirrored steps (compared by title) only gained. A step's own how, done-when and owner may
+// change only by a split: the step was a leaf, became a group with no own work, and a new sub-step with
+// its title carries exactly the work it had. Anything else that rewrites them voids the approval.
 const pureAdd = (prev: Plan, next: Plan): boolean => {
   if (prev.title !== next.title) return false
-  const groups = new Set(next.nodes.map(n => n.parentId).filter((id): id is string => id !== null))
-  const sig = (n: PlanNode): string =>
-    JSON.stringify(
-      groups.has(n.id)
-        ? [n.id, n.parentId, n.title, n.parallel === true, n.order ?? 0]
-        : [n.id, n.parentId, n.title, n.detail ?? '', n.doneWhen ?? '', n.owner ?? 'claude', n.parallel === true, n.order ?? 0],
-    )
-  const nextOwn = new Map(next.nodes.filter(n => n.source === 'plan').map(n => [n.id, sig(n)]))
-  for (const n of prev.nodes.filter(x => x.source === 'plan')) if (nextOwn.get(n.id) !== sig(n)) return false
+  const groupsOf = (plan: Plan): Set<string> => new Set(plan.nodes.map(n => n.parentId).filter((id): id is string => id !== null))
+  const wasGroup = groupsOf(prev)
+  const isGroup = groupsOf(next)
+  const prevIds = new Set(prev.nodes.map(n => n.id))
+  const place = (n: PlanNode): string => JSON.stringify([n.id, n.parentId, n.title, n.parallel === true, n.order ?? 0])
+  const work = (n: Pick<PlanNode, 'detail' | 'doneWhen' | 'owner'>): string => JSON.stringify([n.detail ?? '', n.doneWhen ?? '', n.owner ?? 'claude'])
+  const nextOwn = new Map(next.nodes.filter(n => n.source === 'plan').map(n => [n.id, n]))
+  for (const n of prev.nodes.filter(x => x.source === 'plan')) {
+    const m = nextOwn.get(n.id)
+    if (m === undefined || place(m) !== place(n)) return false
+    if (work(m) === work(n)) continue
+    const split =
+      !wasGroup.has(n.id) &&
+      isGroup.has(n.id) &&
+      work(m) === work({}) &&
+      next.nodes.some(c => c.parentId === n.id && !prevIds.has(c.id) && c.title === n.title && work(c) === work(n))
+    if (!split) return false
+  }
   const left = new Map<string, number>()
   for (const n of prev.nodes.filter(x => x.source !== 'plan')) left.set(`${n.source}:${n.title}`, (left.get(`${n.source}:${n.title}`) ?? 0) + 1)
   for (const n of next.nodes.filter(x => x.source !== 'plan')) {

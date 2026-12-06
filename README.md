@@ -278,6 +278,8 @@ npm run check
 - Notification types other than `permission_prompt` are not mapped to an activity.
 - A subagent's permission prompt shows as the main session waiting for permission.
 - Dialogs cover the pane.
+- Plan approval keeps a cooperative Claude waiting for you. It is not a security boundary against a model working against you: approvals and edits reach the plugin through a file in `~/.claude/todo-list` that the session's own shell can write, and the gate fails open after 3 denies in a turn.
+- The viewer's login cookie is sent to every service on `127.0.0.1`, because cookies are not scoped by port. The viewer assumes a single-user machine whose local services you trust.
 
 ## Star history
 

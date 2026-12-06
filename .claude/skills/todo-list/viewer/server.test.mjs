@@ -499,6 +499,14 @@ test('the seq continues from the ack after the inbox was compacted, and a restar
   fs.rmSync(folder, { recursive: true, force: true })
 })
 
+test('a forged huge seq in the inbox does not push the next seq out of the range the mod applies', async () => {
+  fs.writeFileSync(path.join(dir, 'e9.json'), JSON.stringify(record2('e9')))
+  fs.writeFileSync(path.join(dir, 'e9.ack.json'), JSON.stringify({ seq: 4, results: [{ seq: 4, ok: true }] }))
+  fs.writeFileSync(inboxPath('e9'), `${JSON.stringify({ seq: 1e300, at: NOW, baseRev: 3, ops: OPS })}\n`, { mode: 0o600 })
+  assert.deepEqual(JSON.parse((await post(running.port, 'e9')).body), { seq: 5 })
+  assert.deepEqual(JSON.parse((await post(running.port, 'e9')).body), { seq: 6 })
+})
+
 test('when the ack advances the acked lines leave the inbox, the rest stay, and the page gets the results', async () => {
   fs.writeFileSync(path.join(dir, 'e4.json'), JSON.stringify(record2('e4')))
   for (let i = 0; i < 3; i += 1) await post(running.port, 'e4')
