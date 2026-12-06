@@ -253,6 +253,7 @@ test('only the whitelisted files are served, whatever the path says', async () =
     assert.equal((await request(running.port, bad, { cookie: COOKIE })).status, 404, bad)
   }
   assert.equal((await request(running.port, '/layout.mjs')).status, 200)
+  assert.equal((await request(running.port, '/keys.mjs')).status, 200)
 })
 
 test('methods other than GET and HEAD are refused', async () => {

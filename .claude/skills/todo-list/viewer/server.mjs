@@ -67,6 +67,7 @@ export const VERSION = readVersion()
 export const STATIC_FILES = {
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/chain-layout.mjs': { file: 'chain-layout.mjs', type: 'text/javascript; charset=utf-8' },
+  '/keys.mjs': { file: 'keys.mjs', type: 'text/javascript; charset=utf-8' },
   '/locked.css': { file: 'locked.css', type: 'text/css; charset=utf-8' },
   '/layout.mjs': { file: 'layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/ops.mjs': { file: 'ops.mjs', type: 'text/javascript; charset=utf-8' },

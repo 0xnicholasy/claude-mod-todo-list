@@ -1754,3 +1754,128 @@ select {
 .chain-list li + li {
   margin-top: 4px;
 }
+
+/* ---- help panel */
+
+.help-btn {
+  margin-left: auto;
+}
+
+dialog.help {
+  width: min(720px, calc(100vw - 32px));
+  max-width: 720px;
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+dialog.help::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.help-box {
+  max-height: calc(100vh - 48px);
+  padding: 16px 20px 24px;
+  overflow-y: auto;
+}
+
+.help-section + .help-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.help-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.help-heading {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.help-group {
+  margin-top: 16px;
+}
+
+.help-group-title {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.help-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 16px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.help-row.control {
+  grid-template-columns: minmax(120px, 220px) minmax(0, 1fr);
+}
+
+.help-label {
+  min-width: 0;
+}
+
+.help-row.control .help-label {
+  font-weight: 500;
+}
+
+.help-text {
+  color: var(--muted);
+}
+
+.help-keys {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.help-combo {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.help-or {
+  margin: 0 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.help kbd {
+  min-width: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--panel);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  color: var(--text);
+}
+
+@media (max-width: 560px) {
+  .help-row.control {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}

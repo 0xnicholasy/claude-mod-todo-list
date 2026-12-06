@@ -11,6 +11,17 @@ import('/chain-layout.mjs')
     render()
   })
   .catch(() => {})
+// The shortcuts and the help panel load the same way: until keys.mjs loads, or on a server that does not
+// have it, the page works without them.
+let keys = null
+let IS_MAC = false
+import('/keys.mjs')
+  .then(module => {
+    keys = module
+    IS_MAC = module.isMacPlatform(navigator.userAgentData?.platform ?? navigator.platform ?? '')
+    mountHelp()
+  })
+  .catch(() => {})
 import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
 import {
   addAfterOp,
@@ -442,6 +453,7 @@ const ICONS = {
   trash: 'M3.5 4.5h9 M6.5 4.5V3h3v1.5 M5 4.5l.5 8.5h5l.5-8.5',
   send: 'M8 12.5V3.5 M4 7.5l4-4 4 4',
   check: 'M2.5 6.5l2.5 2.5 4.5-5',
+  help: 'M6 6.2a2 2 0 1 1 3 1.7c-.7.4-1 .8-1 1.6 M8 11.8v.4',
   link: 'M7 9a2.5 2.5 0 0 0 3.5 0l2-2a2.5 2.5 0 0 0-3.5-3.5l-.8.8 M9 7a2.5 2.5 0 0 0-3.5 0l-2 2a2.5 2.5 0 0 0 3.5 3.5l.8-.8',
 }
 const ACTION_SIZE = 24
@@ -1007,9 +1019,9 @@ const drawChart = view => {
       svgEl?.focus()
     })
   tools.append(
-    tool(ICONS.zoomIn, 'Zoom in', () => zoomByCurrent?.(1.2)),
-    tool(ICONS.zoomOut, 'Zoom out', () => zoomByCurrent?.(1 / 1.2)),
-    tool(ICONS.fit, 'Fit to view', () => currentFit?.(FIT_BUTTON_MIN)),
+    tool(ICONS.zoomIn, withKey('Zoom in', 'zoom-in'), () => zoomByCurrent?.(1.2)),
+    tool(ICONS.zoomOut, withKey('Zoom out', 'zoom-out'), () => zoomByCurrent?.(1 / 1.2)),
+    tool(ICONS.fit, withKey('Fit to view', 'fit'), () => currentFit?.(FIT_BUTTON_MIN)),
   )
   chartEl.append(tools)
   selBarEl = el('div', 'sel-bar')
@@ -1301,6 +1313,7 @@ const buildHead = view => {
     remove.append(iconSvg(ICONS.trash), el('span', '', 'Remove'))
     barRow.append(remove)
   }
+  addHelpButton(barRow)
   const main = el('div', 'head-main')
   const left = el('div', 'head-title')
   if (editable(view)) {
@@ -1357,6 +1370,10 @@ const buildHead = view => {
     refs.send.setAttribute('aria-label', 'Send')
     refs.send.append(iconSvg(ICONS.send, { className: 'icon send-icon' }))
     refs.send.disabled = true
+    // Esc leaves the field, so the canvas shortcuts work again without reaching for the mouse.
+    refs.message.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !event.isComposing) refs.message.blur()
+    })
     refs.message.addEventListener('input', () => {
       refs.send.disabled = refs.message.value.trim() === ''
     })
@@ -1617,13 +1634,256 @@ const renderInspector = () => {
   buildInspector(view, node)
 }
 
+// ---- help panel and shortcuts
+// keys.mjs decides which key is which shortcut; the actions run here, on the same functions the buttons call.
+
+const withKey = (label, id) => (keys === null ? label : `${label} (${keys.shortcutText(id, IS_MAC)})`)
+
+let helpDialog = null
+const helpOpen = () => helpDialog !== null && helpDialog.open
+const closeHelp = () => helpDialog?.close()
+
+const openHelp = () => {
+  if (keys === null) return
+  if (helpDialog === null) {
+    helpDialog = buildHelp()
+    document.body.append(helpDialog)
+  }
+  if (!helpDialog.open) helpDialog.showModal()
+}
+
+const addHelpButton = bar => {
+  if (keys === null || bar.querySelector('.help-btn') !== null) return
+  const node = iconButton(ICONS.help, 'Help', 'icon-btn help-btn', openHelp)
+  node.title = withKey('Help', 'help')
+  bar.append(node)
+}
+
+// With no session the header is empty; the help button still has a place.
+const addHelpOnlyBar = () => {
+  if (keys === null) return
+  const bar = el('div', 'head-bar')
+  addHelpButton(bar)
+  headEl.append(bar)
+}
+
+// Called once keys.mjs has loaded: adds the button to the header already drawn and redraws the canvas
+// tools so their titles name the shortcuts.
+const mountHelp = () => {
+  const bar = headEl.querySelector('.head-bar')
+  if (bar !== null) addHelpButton(bar)
+  else if (headEl.childElementCount === 0) addHelpOnlyBar()
+  drawnJson = null
+  chainDrawnKey = null
+  render()
+}
+
+const keysNode = text => {
+  const wrap = el('span', 'help-keys')
+  for (const [index, combo] of keys.keyParts(text, IS_MAC).entries()) {
+    if (index > 0) wrap.append(el('span', 'help-or', 'or'))
+    const group = el('span', 'help-combo')
+    for (const part of combo) group.append(el('kbd', '', part))
+    wrap.append(group)
+  }
+
+  return wrap
+}
+
+const helpGroup = (title, rows) => {
+  const group = el('div', 'help-group')
+  group.append(el('h3', 'help-group-title', title), ...rows)
+
+  return group
+}
+
+const shortcutRows = group =>
+  keys.SHORTCUTS.filter(item => item.group === group).map(item => {
+    const row = el('div', 'help-row')
+    row.append(el('span', 'help-label', item.label), keysNode(IS_MAC ? item.mac : item.other))
+
+    return row
+  })
+
+// What each control does, as the code builds it. [group, [[control, what it does], ...]].
+const HELP_CONTROLS = [
+  ['Session list', [
+    ['Session row', 'Opens that session. Shows its state, name, last update, short id and steps done.'],
+    ['x on a row', 'Ended sessions only. Appears on hover or focus and removes the session.'],
+    ['Clear', 'In the Ended heading. Asks, then removes every ended session.'],
+  ]],
+  ['Header', [
+    ['Short id', 'Copies the command that resumes the session.'],
+    ['Link', 'Copies a link to this session.'],
+    ['Plan / Chain', 'Switches between the session plan and the ultraplan todo chain. Shown only when the session folder has a chain.'],
+    ['Remove', 'Ended sessions only. Removes the session.'],
+    ['Help', 'Opens this panel.'],
+    ['Plan title', 'Editable plans. Enter or leaving the field saves; Esc restores.'],
+    ['Awaiting approval, Approved', 'Show where the plan needs approval and where it has it.'],
+    ['Approve and start', 'Editable plans that wait for approval. Approves the plan.'],
+    ['Message Claude, Send', 'Editable plans. Sends a message to Claude.'],
+  ]],
+  ['Canvas', [
+    ['Zoom in, Zoom out, Fit to view', 'Top right of the plan and the chain. Fit scales the whole drawing to the canvas.'],
+    ['Add step after, Add sub-step, Delete step', 'Editable plans. Appear over an unselected step you point at.'],
+    ['Selection bar', 'Editable plans. Over the selected steps: set status, set owner (one step), add a step after or a sub-step (one step), delete. A step with sub-steps asks Delete or Keep first.'],
+    ['Marks on a step', 'Show a step added by Claude after approval, or edited by you.'],
+  ]],
+  ['Mouse, trackpad and touch', [
+    ['Drag empty canvas', 'Pans. On the chain, and on read-only plans, dragging a box pans too.'],
+    ['Wheel, pinch', 'Zooms at the pointer.'],
+    ['Sideways wheel, swipe, Shift + wheel', 'Pans left and right.'],
+    ['Click a step', 'Selects it and opens its panel. Click empty canvas to clear. On the chain, click a todo.'],
+    ['Shift + click', 'Editable plans. Adds a step to the selection or removes it.'],
+    ['Shift + drag empty canvas', 'Editable plans. Selects the steps inside the rectangle.'],
+    ['Drag a step', 'Editable plans. Moves it; a line shows where it will land.'],
+    ['Double-click', 'Editable plans. On empty canvas adds a step there; on a step edits its title.'],
+  ]],
+  ['Step panel', [
+    ['Close', 'Closes the panel and clears the selection.'],
+    ['Saving, Saved', 'Whether your last change reached the plan.'],
+    ['What, Status, Owner, How, Done when, Note', 'The step fields. Changes save when you stop typing or leave the field. Disabled on read-only plans.'],
+    ['Run sub-steps in parallel', 'Steps that have sub-steps only.'],
+    ['Delete step', 'Editable plans. Removes the step.'],
+  ]],
+  ['Chain', [
+    ['Chain list', 'Shown when the folder has more than one chain. Picks which one to draw.'],
+    ['Chain header', 'Title, status, branch, progress, and the todo that is running or next.'],
+    ['Dot with a number', 'On a todo box. How many sessions work on it.'],
+    ['Todo panel', 'Needs links jump to that todo; Sessions links open that session on this chain. With no todo selected it shows the goal, decisions, log and backlog.'],
+  ]],
+]
+
+const controlRows = rows =>
+  rows.map(([name, text]) => {
+    const row = el('div', 'help-row control')
+    row.append(el('span', 'help-label', name), el('span', 'help-text', text))
+
+    return row
+  })
+
+const buildHelp = () => {
+  const dialog = el('dialog', 'help')
+  dialog.setAttribute('aria-label', 'Help')
+  const box = el('div', 'help-box')
+  const shortcuts = el('section', 'help-section')
+  const top = el('div', 'help-top')
+  top.append(el('h2', 'help-heading', 'Keyboard shortcuts'), iconButton(ICONS.remove, 'Close', 'icon-btn', closeHelp))
+  shortcuts.append(top, ...keys.GROUPS.map(group => helpGroup(group, shortcutRows(group))))
+  const controls = el('section', 'help-section')
+  controls.append(el('h2', 'help-heading', 'Buttons and options'), ...HELP_CONTROLS.map(([title, rows]) => helpGroup(title, controlRows(rows))))
+  box.append(shortcuts, controls)
+  dialog.append(box)
+  // A click on the backdrop lands on the dialog element itself, not on the box inside it.
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close()
+  })
+
+  return dialog
+}
+
+const focusCanvas = () => (chainShown ? chartEl.querySelector('svg[tabindex]') : svgEl)?.focus({ preventScroll: true })
+
+// The new shortcuts. True when one acted (the browser's own action is then stopped). Never in a text
+// field, except Mod+K, which leaves it for the message field.
+const runShortcut = (event, inField) => {
+  if (keys === null || event.isComposing || event.keyCode === 229) return false
+  const id = keys.matchShortcut(event, IS_MAC)
+  if (id === null || (inField && id !== 'composer')) return false
+  const view = chart?.view
+  const acted = () => {
+    event.preventDefault()
+
+    return true
+  }
+  if (id === 'help') {
+    openHelp()
+
+    return acted()
+  }
+  if (id === 'zoom-in' || id === 'zoom-out') {
+    const zoom = chainShown ? chainZoom : chart === null ? null : zoomByCurrent
+    if (!zoom) return false
+    zoom(id === 'zoom-in' ? 1.2 : 1 / 1.2)
+    focusCanvas()
+
+    return acted()
+  }
+  if (id === 'fit') {
+    if (chainShown) {
+      if (chainLayoutNow === null) return false
+      fitChain(chainLayoutNow, chainViewKey, FIT_BUTTON_MIN)
+    } else if (chart !== null && currentFit) currentFit(FIT_BUTTON_MIN)
+    else return false
+    focusCanvas()
+
+    return acted()
+  }
+  if (id === 'view-plan' || id === 'view-chain') {
+    const mode = headRefs?.mode
+    if (mode === undefined || mode.hidden) return false
+    setChainMode(headKeySession(), id === 'view-chain' ? 'chain' : 'plan')
+
+    return acted()
+  }
+  if (id === 'session-prev' || id === 'session-next') {
+    if (sessions.length === 0) return false
+    const at = sessions.indexOf(selectedSession())
+    const next = Math.min(sessions.length - 1, Math.max(0, at + (id === 'session-next' ? 1 : -1)))
+    if (next !== at) location.hash = encodeURIComponent(sessions[next].sessionId)
+
+    return acted()
+  }
+  if (id === 'composer') {
+    const message = headRefs?.message
+    if (composerEl.hidden || message === undefined) return false
+    message.focus()
+
+    return acted()
+  }
+  if (id === 'select-all') {
+    if (chart === null) return false
+    const ids = view.plan.nodes.map(node => node.id).filter(nodeId => chart.boxes.has(nodeId))
+    if (ids.length === 0) return false
+    selectMany(ids)
+
+    return acted()
+  }
+  const hasStep = view !== undefined && editable(view) && selectedId !== null && chart.byId.has(selectedId)
+  if (id === 'edit-title') {
+    if (!hasStep) return false
+    openEditor(selectedId)
+
+    return acted()
+  }
+  if (id === 'remove') {
+    // Same reach as the Delete key: only with the canvas focused.
+    if (!hasStep || (event.target !== document.body && event.target !== svgEl)) return false
+    requestRemoveMany(view)
+
+    return acted()
+  }
+
+  return false
+}
+
 // ---- keyboard
 
 document.addEventListener('keydown', event => {
-  const view = chart?.view
-  if (!view) return
+  // The help panel is modal: the plan behind it gets no keys, and ? closes it.
+  if (helpOpen()) {
+    if (keys?.matchShortcut(event, IS_MAC) === 'help') {
+      event.preventDefault()
+      closeHelp()
+    }
+
+    return
+  }
   const target = event.target
   const inField = target instanceof Element && target.closest('input, textarea, select')
+  if (runShortcut(event, inField)) return
+  const view = chart?.view
+  if (!view) return
   const modifier = event.metaKey || event.ctrlKey
   const key = event.key.toLowerCase()
   if (modifier && !inField && !event.altKey && !event.shiftKey && editable(view) && (key === 'd' || key === 'c' || key === 'v')) {
@@ -2095,9 +2355,9 @@ const drawChain = (view, chain, key) => {
       node.focus()
     })
   tools.append(
-    tool(ICONS.zoomIn, 'Zoom in', () => chainZoom?.(1.2)),
-    tool(ICONS.zoomOut, 'Zoom out', () => chainZoom?.(1 / 1.2)),
-    tool(ICONS.fit, 'Fit to view', () => fitChain(layout, chainViewKey, FIT_BUTTON_MIN)),
+    tool(ICONS.zoomIn, withKey('Zoom in', 'zoom-in'), () => chainZoom?.(1.2)),
+    tool(ICONS.zoomOut, withKey('Zoom out', 'zoom-out'), () => chainZoom?.(1 / 1.2)),
+    tool(ICONS.fit, withKey('Fit to view', 'fit'), () => fitChain(layout, chainViewKey, FIT_BUTTON_MIN)),
   )
   chartEl.append(tools)
 }
@@ -2253,7 +2513,7 @@ const renderChain = view => {
 }
 
 document.addEventListener('keydown', event => {
-  if (!chainShown || event.key !== 'Escape') return
+  if (!chainShown || event.key !== 'Escape' || helpOpen()) return
   if (event.target instanceof Element && event.target.closest('input, textarea, select')) return
   selectTodo(null)
 })
@@ -2499,6 +2759,7 @@ const render = () => {
   drawnJson = json
   if (!view) {
     headEl.replaceChildren()
+    addHelpOnlyBar()
     headRefs = null
     headKey = ''
     chart = null
