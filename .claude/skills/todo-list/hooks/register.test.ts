@@ -182,7 +182,8 @@ test('turn.start appends the plan as a user row only when the model does not hol
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('store.get', async () => ({ value: undefined }))
   on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
-  on('session.compact', async (_$, e) => ({ messages: e.messages }))
+  let skipNext = false
+  on('session.compact', async (_$, e) => (skipNext ? { skip: 'vetoed' } : { messages: e.messages }))
   const rows = recordRows(on)
   await $.turn.start({ text: 'hello', turnId: 't1' })
   expect(rows).toEqual([])
@@ -198,6 +199,14 @@ test('turn.start appends the plan as a user row only when the model does not hol
   expect(rows[0]?.content).toContain(`update it with ${TOOL}`)
   expect(rows[0]?.content).toContain('1.2 [pending] Write')
   await $.turn.start({ text: 'and again', turnId: 't4' })
+  expect(rows).toHaveLength(1)
+  // A precompute installs nothing and a skip changes nothing: the model still holds the plan.
+  await $.session.compact({ trigger: 'precompute', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after precompute', turnId: 't5' })
+  expect(rows).toHaveLength(1)
+  skipNext = true
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after skip', turnId: 't6' })
   expect(rows).toHaveLength(1)
   // The prompt itself no longer carries the plan.
   const out = await $.prompt.submit({ text: 'continue', wait: false, origin: USER })

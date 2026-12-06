@@ -196,9 +196,8 @@ export const INSTRUCTION_ID = 'todo-list:plan'
 // In the system prompt of every request: only when to plan. How to use the ops is in the tool description.
 export const INSTRUCTION_TEXT = (toolName: string): string =>
   `Plan tree: before any tool that is not read-only, plan with ${toolName} (op "set"); if it is deferred, load it with ToolSearch (query "select:${toolName}"). ` +
-  'Put steps that do not conflict under a "parallel": true parent and run them at once. ' +
-  'Keep one leaf in_progress; mark leaves completed when done, blocked or skipped with a note when not. ' +
-  'If a requirement is unclear, ask with AskUserQuestion and block the step. Pure Q&A needs no plan.'
+  'Put steps that do not conflict under a "parallel": true parent and run them concurrently (several Agent calls in one message); outside a parallel group keep one leaf in_progress. Mark leaves completed when done, blocked or skipped with a note when not. ' +
+  'If a requirement is unclear, ask with AskUserQuestion and block the step with the question as the note. Pure Q&A needs no plan.'
 
 // Sent with each new prompt (D12). `format` renders the tree; without it the ids and statuses are listed.
 // Returns undefined for an empty plan.

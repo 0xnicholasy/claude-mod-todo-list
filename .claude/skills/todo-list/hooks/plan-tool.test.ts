@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { emptyPlan, setPlan, updateNodes } from './plan'
 import type { Plan } from './plan'
-import { applyPlanOp, formatForModel, parsePlanInput, PLAN_INPUT_SCHEMA, PLAN_TOOL_DESCRIPTION, PLAN_TOOL_SHORT_NAME, touchesPlan } from './plan-tool'
+import { applyPlanOp, formatForModel, formatNode, parsePlanInput, PLAN_INPUT_SCHEMA, PLAN_TOOL_DESCRIPTION, PLAN_TOOL_SHORT_NAME, touchesPlan } from './plan-tool'
 import type { PlanOp } from './plan-tool'
 
 const parsed = (raw: unknown): PlanOp => {
@@ -148,14 +148,36 @@ test('applyPlanOp runs set, add, update, remove and show against the plan', () =
 
 test('formatForModel prints a finished subtree as one line with a count and keeps unfinished steps whole', () => {
   const set = built(setPlan(emptyPlan(), 'T', [{ title: 'Done group', children: [{ title: 'a' }, { title: 'b' }] }, { title: 'Open group', children: [{ title: 'c' }, { title: 'd' }] }], 1))
-  const done = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'skipped', note: 'n/a' }, { id: '2.1', status: 'in_progress' }], 2))
+  const done = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'skipped' }, { id: '2.1', status: 'in_progress' }], 2))
   const text = formatForModel(done)
-  expect(text).toContain('1 [completed] Done group (2 finished substeps hidden)')
+  expect(text).toContain('1 [completed] Done group (2 finished sub-steps hidden; show 1 to list)')
   expect(text).not.toContain('1.1')
   expect(text).not.toContain('1.2')
   expect(text).toContain('2 [in_progress] Open group')
   expect(text).toContain('2.1 [in_progress] c')
   expect(text).toContain('2.2 [pending] d')
+})
+
+test('a finished subtree with a skipped step that has a note stays listed, and show lists a parent\'s substeps', () => {
+  const set = built(setPlan(emptyPlan(), 'T', [{ title: 'Group', children: [{ title: 'a' }, { title: 'b' }] }, { title: 'Next' }], 1))
+  const done = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'skipped', note: 'n/a' }], 2))
+  const text = formatForModel(done)
+  expect(text).toContain('1.2 [skipped] b (n/a)')
+  expect(text).not.toContain('hidden')
+  const all = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'completed' }], 2))
+  expect(formatNode(all, '1')).toContain('1.2 [completed] b')
+})
+
+test('the update result names the next step with its how and done-when, and blocked steps when none is ready', () => {
+  const set = built(setPlan(emptyPlan(), 'T', [{ title: 'A' }, { title: 'B', detail: 'do it', doneWhen: 'it is done' }, { title: 'C' }], 1))
+  const r = applyPlanOp(set, parsed({ op: 'update', updates: [{ id: '1', status: 'completed' }] }), 2)
+  expect('text' in r && r.text).toBe('Updated: 1 completed. Plan 1/3 done; next: 2 B\n  how: do it\n  done when: it is done')
+  const blocked = built(updateNodes(set, [{ id: '1', status: 'completed' }, { id: '2', status: 'blocked', note: 'x' }], 2))
+  const r2 = applyPlanOp(blocked, parsed({ op: 'update', updates: [{ id: '3', status: 'blocked', note: 'y' }] }), 3)
+  expect('text' in r2 && r2.text).toBe('Updated: 1 blocked. Plan 1/3 done; no step ready; 2 blocked: 2, 3')
+  const finished = built(updateNodes(set, [{ id: '1', status: 'completed' }, { id: '2', status: 'completed' }], 2))
+  const r3 = applyPlanOp(finished, parsed({ op: 'update', updates: [{ id: '3', status: 'skipped' }] }), 3)
+  expect('text' in r3 && r3.text).toContain('no step left')
 })
 
 test('applyPlanOp returns Error-prefixed text for a rejected op and leaves the caller plan untouched', () => {

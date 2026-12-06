@@ -30,3 +30,10 @@ test('needsTree is false for status and title edits and true for added, removed,
   expect(needsTree(base, { ...base, nodes: base.nodes.slice(0, 1) })).toBe(true)
   expect(needsTree(base, { ...base, nodes: [...base.nodes].reverse() })).toBe(true)
 })
+
+test('needsTree is true for a changed note, a title longer than the change list quotes, and another current step', () => {
+  const note = built(updateNodes(base, [{ id: '1', status: 'blocked', note: 'waiting' }], 2))
+  expect(needsTree(base, built(updateNodes(note, [{ id: '1', note: 'other reason' }], 3)))).toBe(true)
+  expect(needsTree(base, built(updateNodes(base, [{ id: '1', title: 'x'.repeat(61) }], 2)))).toBe(true)
+  expect(needsTree(base, built(updateNodes(base, [{ id: '1', status: 'completed' }], 2)))).toBe(true)
+})

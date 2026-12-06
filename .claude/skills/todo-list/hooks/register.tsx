@@ -7,7 +7,7 @@ import { needsRefit } from './fit'
 import type { PaneFit } from './fit'
 import { approvalOf, approvalRequired, approvalWaitText, approvedPromptText, approvePlan, awaitingApproval, commit } from './approval'
 import type { ApproveResult } from './approval'
-import { ackText, applyBatch, editNote, emptyAck, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
+import { ackText, applyBatch, changesCut, editNote, emptyAck, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { AckResult, BatchOutcome, InboxBatch } from './edits'
 import type { GateDecision, GateTransition } from './gate'
 import { FILE_WRITER_TOOLS, INSTRUCTION_ID, INSTRUCTION_TEXT, onNewPrompt, onPlanTouched, planContext, SHELL_TOOLS, transition } from './gate'
@@ -741,22 +741,31 @@ async function tellClaude($: EngineInterface, text: string): Promise<string | un
 }
 
 // The plan text for a note to the model, or '' when the model already holds this exact plan (or there is
-// none). Sending it records it as known.
-async function planContextText($: EngineInterface): Promise<string> {
+// none), with the fingerprint to record once the text was delivered (markSent). Recording before delivery
+// would leave the model believed to hold a plan it never got.
+type PlanContext = { text: string; print: string | null }
+async function planContextText($: EngineInterface): Promise<PlanContext> {
   const name = (await read($, planTool)).name ?? PLAN_TOOL_FULL_NAME
   const current = await read($, plan)
   const text = planContext(current, name, formatForModel)
-  if (text === undefined) return ''
+  if (text === undefined) return { text: '', print: null }
   const print = fingerprint(formatForModel(current))
-  if (!shouldSendPlan(print, await read($, sentPlan))) return ''
-  await update($, sentPlan, () => print)
+  if (!shouldSendPlan(print, await read($, sentPlan))) return { text: '', print: null }
 
-  return text
+  return { text, print }
+}
+
+async function markSent($: EngineInterface, print: string | null): Promise<void> {
+  if (print !== null) await update($, sentPlan, () => print)
 }
 
 // The user approved: Claude starts, at once when idle, else it reads the note.
 async function startAfterApproval($: EngineInterface, rev: number): Promise<string | undefined> {
-  return tellClaude($, approvedPromptText(rev, await planContextText($)))
+  const ctx = await planContextText($)
+  const warning = await tellClaude($, approvedPromptText(rev, ctx.text))
+  await markSent($, ctx.print)
+
+  return warning
 }
 
 // `/todo approve`: approves the revision the plan has now.
@@ -848,18 +857,20 @@ async function applyInboxBatch($: EngineInterface, dir: string, sessionId: strin
   const warnings: string[] = []
   if (done.changes.length > 0) {
     // The tree rides the note only when the model needs it: it was not holding the plan before the edit, or
-    // the edit renumbered, added, removed or moved steps, or changed a how or done-when text.
+    // the edit renumbered, added, removed or moved steps, changed a how, done-when or note text or a long title, moved the current step, or the change list is cut.
     const known = await read($, sentPlan)
-    const sendTree = known !== fingerprint(formatForModel(before)) || needsTree(before, done.plan)
-    await update($, sentPlan, () => fingerprint(formatForModel(done.plan)))
+    const sendTree = known !== fingerprint(formatForModel(before)) || needsTree(before, done.plan) || changesCut(done.changes)
     await appendNote($, editNote(done.changes, sendTree ? formatForModel(done.plan) : ''))
+    await update($, sentPlan, () => fingerprint(formatForModel(done.plan)))
   }
   if (done.approved !== null) {
     const warning = await startAfterApproval($, done.approved.rev)
     if (warning !== undefined) warnings.push(warning)
   }
   for (const text of done.messages) {
-    const warning = await tellClaude($, messageText(text, await planContextText($)))
+    const ctx = await planContextText($)
+    const warning = await tellClaude($, messageText(text, ctx.text))
+    await markSent($, ctx.print)
     if (warning !== undefined) warnings.push(warning)
   }
   if (warnings.length > 0) await recordAck($, dir, sessionId, { ...result, warning: warnings[0] })
@@ -1216,7 +1227,9 @@ export const register: Register = (on, options) => {
   // A subagent's compaction (agentId set) leaves the main conversation alone.
   on('session.compact', async ($, e, next) => {
     const result = await next(e)
-    if (e.agentId === undefined) await guard($, 'compact resend', undefined, () => update($, sentPlan, () => null))
+    // A precompute installs nothing and a skip leaves the conversation as it is; the model still holds the plan.
+    const compacted = e.trigger !== 'precompute' && !('skip' in result)
+    if (e.agentId === undefined && compacted) await guard($, 'compact resend', undefined, () => update($, sentPlan, () => null))
 
     return result
   })
@@ -1365,8 +1378,10 @@ export const register: Register = (on, options) => {
     // D12: the plan rides a new prompt as a user-role row the model reads (the person does not see it as
     // typed) when it differs from what the model last received, so ids resync after a compaction.
     await guard($, 'plan context', undefined, async () => {
-      const text = await planContextText($)
-      if (text !== '') await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+      const ctx = await planContextText($)
+      if (ctx.text === '') return
+      await appendNote($, ctx.text)
+      await markSent($, ctx.print)
     })
 
     return next(e)
