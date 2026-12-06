@@ -1,5 +1,5 @@
-// Pure left-to-right layout of an ultraplan todo chain. No DOM: the browser passes a text measurer, the tests a fake one.
-// A todo sits in the column after the deepest todo it needs. An edge that would close a cycle is left out of the
+// Pure top-to-bottom layout of an ultraplan todo chain. No DOM: the browser passes a text measurer, the tests a fake one.
+// A todo sits in the rank below the deepest todo it needs. An edge that would close a cycle is left out of the
 // layering and still returned, flagged `back`.
 import { truncate, wrapText } from './layout.mjs'
 
@@ -7,8 +7,10 @@ export const BOX_WIDTH = 220
 export const PAD_X = 14
 export const CHAIN_PAD = 10
 export const LINE_HEIGHT = 18
-export const COL_GAP = 72
-export const ROW_GAP = 16
+// Ranks run top to bottom: a todo sits below everything it needs. RANK_GAP is the space between ranks,
+// BOX_GAP the space between todos side by side in one rank.
+export const RANK_GAP = 56
+export const BOX_GAP = 24
 export const MARGIN = 32
 export const TITLE_LINES = 2
 const MAX_TODOS = 300
@@ -26,14 +28,12 @@ const heightOf = lineCount => CHAIN_PAD * 2 + LINE_HEIGHT * (lineCount + 2)
 
 export const layoutChain = (rawTodos, measure) => {
   const todos = rawTodos.slice(0, MAX_TODOS)
-  if (todos.length === 0) return { boxes: [], edges: [], width: 0, height: 0, columns: 0 }
+  if (todos.length === 0) return { boxes: [], edges: [], width: 0, height: 0, ranks: 0 }
   const ids = new Set(todos.map(todo => todo.id))
   const needsOf = new Map(todos.map(todo => [todo.id, [...new Set((todo.needs ?? []).filter(id => ids.has(id) && id !== todo.id))]]))
   const everyone = new Set(todos.filter(todo => todo.needsAll === true).map(todo => todo.id))
 
-  // Column = longest path over the needs of the todos that are not needsAll. DFS marks a need that is on the
-  // stack as a back edge; `state` 1 is on the stack, 2 is done.
-  const column = new Map()
+  const rank = new Map()
   const state = new Map()
   const back = new Set()
   const visit = root => {
@@ -45,7 +45,6 @@ export const layoutChain = (rawTodos, measure) => {
       if (top.at < needs.length) {
         const need = needs[top.at]
         top.at += 1
-        // A needsAll todo waits for everything, so a todo that needs it closes a cycle.
         if (state.get(need) === 1 || everyone.has(need)) back.add(`${need}>${top.id}`)
         else if (state.get(need) === undefined) {
           state.set(need, 1)
@@ -53,19 +52,18 @@ export const layoutChain = (rawTodos, measure) => {
         }
         continue
       }
-      let col = 0
-      for (const need of needs) if (!back.has(`${need}>${top.id}`) && column.has(need)) col = Math.max(col, column.get(need) + 1)
-      column.set(top.id, col)
+      let level = 0
+      for (const need of needs) if (!back.has(`${need}>${top.id}`) && rank.has(need)) level = Math.max(level, rank.get(need) + 1)
+      rank.set(top.id, level)
       state.set(top.id, 2)
       stack.pop()
     }
   }
   for (const todo of todos) if (state.get(todo.id) === undefined) visit(todo.id)
-  // needsAll todos land after everything else.
   const others = todos.filter(todo => !everyone.has(todo.id))
-  const last = others.length === 0 ? 0 : Math.max(...others.map(todo => column.get(todo.id))) + 1
-  for (const id of everyone) column.set(id, last)
-  const columns = Math.max(...column.values()) + 1
+  const last = others.length === 0 ? 0 : Math.max(...others.map(todo => rank.get(todo.id))) + 1
+  for (const id of everyone) rank.set(id, last)
+  const ranks = Math.max(...rank.values()) + 1
 
   const sized = new Map(
     todos.map(todo => {
@@ -74,27 +72,28 @@ export const layoutChain = (rawTodos, measure) => {
       return [todo.id, { lines, h: heightOf(lines.length) }]
     }),
   )
-  const lists = Array.from({ length: columns }, () => [])
-  for (const todo of todos) lists[column.get(todo.id)].push(todo.id)
+  const lists = Array.from({ length: ranks }, () => [])
+  for (const todo of todos) lists[rank.get(todo.id)].push(todo.id)
 
-  // Layered predecessors, for the barycenter pass.
   const before = new Map(todos.map(todo => [todo.id, []]))
   for (const todo of todos) {
     const needs = everyone.has(todo.id) ? others.map(other => other.id) : needsOf.get(todo.id)
-    for (const need of needs) if (need !== todo.id && !back.has(`${need}>${todo.id}`) && column.get(need) < column.get(todo.id)) before.get(todo.id).push(need)
+    for (const need of needs) if (need !== todo.id && !back.has(`${need}>${todo.id}`) && rank.get(need) < rank.get(todo.id)) before.get(todo.id).push(need)
   }
 
+  // Order each rank under the todos it needs: by the mean centre of its needs, measured from the
+  // middle of each rank, since every rank is centred on the widest one.
+  const widthOf = list => list.length * BOX_WIDTH + BOX_GAP * Math.max(0, list.length - 1)
   const centers = new Map()
-  const stack = list => {
-    let y = 0
+  const spread = list => {
+    let x = -widthOf(list) / 2
     for (const id of list) {
-      centers.set(id, y + sized.get(id).h / 2)
-      y += sized.get(id).h + ROW_GAP
+      centers.set(id, x + BOX_WIDTH / 2)
+      x += BOX_WIDTH + BOX_GAP
     }
   }
-  lists.forEach(stack)
-  // One pass left to right: sort a column by the mean centre of its predecessors; ties keep file order.
-  for (let index = 1; index < columns; index += 1) {
+  lists.forEach(spread)
+  for (let index = 1; index < ranks; index += 1) {
     const keyed = lists[index].map((id, at) => {
       const preds = before.get(id)
       const mean = preds.length === 0 ? centers.get(id) : preds.reduce((sum, p) => sum + centers.get(p), 0) / preds.length
@@ -103,39 +102,42 @@ export const layoutChain = (rawTodos, measure) => {
     })
     keyed.sort((a, b) => a.mean - b.mean || a.at - b.at)
     lists[index] = keyed.map(item => item.id)
-    stack(lists[index])
+    spread(lists[index])
   }
 
-  const heights = lists.map(list => list.reduce((sum, id) => sum + sized.get(id).h, 0) + ROW_GAP * Math.max(0, list.length - 1))
-  const tallest = Math.max(...heights)
+  const widest = Math.max(...lists.map(widthOf))
   const boxes = []
   const at = new Map()
-  lists.forEach((list, col) => {
-    let y = MARGIN + (tallest - heights[col]) / 2
-    const x = MARGIN + col * (BOX_WIDTH + COL_GAP)
+  const rowBottom = []
+  let y = MARGIN
+  lists.forEach((list, level) => {
+    let x = MARGIN + (widest - widthOf(list)) / 2
+    let tallest = 0
     for (const id of list) {
       const { lines, h } = sized.get(id)
       const box = { id, x, y, w: BOX_WIDTH, h, lines }
       boxes.push(box)
       at.set(id, box)
-      y += h + ROW_GAP
+      x += BOX_WIDTH + BOX_GAP
+      tallest = Math.max(tallest, h)
     }
+    rowBottom.push(y + tallest)
+    y += tallest + RANK_GAP
   })
 
-  // Edges run from the right side of a need to the left side of the todo. A needsAll todo takes an edge only from
-  // the todos nothing else needs, so the last column does not grow a line from every box.
+  // An edge leaves the bottom centre of a todo and enters the top centre of the one that needs it.
+  // Between todos of one rank (a cycle) it dips below the rank and comes back up into the bottom.
   const needed = new Set(todos.filter(todo => !everyone.has(todo.id)).flatMap(todo => needsOf.get(todo.id)))
   const edges = []
   const addEdge = (from, to) => {
     const a = at.get(from)
     const b = at.get(to)
-    const y1 = a.y + a.h / 2
-    const y2 = b.y + b.h / 2
-    const x1 = a.x + a.w
-    const x2 = b.x
-    const sameColumn = a.x === b.x
-    const mid = sameColumn ? x1 + COL_GAP / 2 : x2 - COL_GAP / 2
-    const points = sameColumn ? [[x1, y1], [mid, y1], [mid, y2], [b.x + b.w, y2]] : [[x1, y1], [mid, y1], [mid, y2], [x2, y2]]
+    const x1 = a.x + a.w / 2
+    const x2 = b.x + b.w / 2
+    const y1 = a.y + a.h
+    const sameRank = rank.get(from) === rank.get(to)
+    const mid = sameRank ? rowBottom[rank.get(from)] + RANK_GAP / 2 : b.y - RANK_GAP / 2
+    const points = [[x1, y1], [x1, mid], [x2, mid], [x2, sameRank ? b.y + b.h : b.y]]
     edges.push(back.has(`${from}>${to}`) ? { from, to, points, back: true } : { from, to, points })
   }
   for (const todo of todos) {
@@ -146,5 +148,5 @@ export const layoutChain = (rawTodos, measure) => {
     for (const need of needsOf.get(todo.id)) addEdge(need, todo.id)
   }
 
-  return { boxes, edges, width: MARGIN * 2 + columns * BOX_WIDTH + (columns - 1) * COL_GAP, height: MARGIN * 2 + tallest, columns }
+  return { boxes, edges, width: MARGIN * 2 + widest, height: y - RANK_GAP + MARGIN, ranks }
 }
