@@ -10,6 +10,8 @@ const DEFAULT_MAX_BYTES = 512 * 1024
 const MAX_FOLDERS = 30
 const MAX_CHAINS = 20
 const MAX_TODOS = 150
+// Needs links across every chain of one answer. Real plans have a few hundred; the rest is dropped, flagged `truncated`.
+const MAX_EDGES = 4000
 const MAX_DECISIONS = 40
 const MAX_BACKLOG = 60
 const MAX_LOG = 150
@@ -426,7 +428,7 @@ const ORDER = { active: 0, unknown: 1, complete: 2 }
 
 // Reads every ultraplan chain the session's repo holds and maps live sessions onto todos. Never throws
 // for a bad cwd or a missing git binary; those give an empty answer or fewer chains.
-export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxBytes = DEFAULT_MAX_BYTES } = {}) => {
+export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxBytes = DEFAULT_MAX_BYTES, maxEdges = MAX_EDGES } = {}) => {
   const info = gitInfoOf(cwd)
   if (info === null) return { repo: null, branch: null, chains: [] }
   // The feature branch is the source of truth (the ultraplan /implement skill reads TODO.md from
@@ -435,9 +437,16 @@ export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxByte
   const fromGit = await gitChains(info, new Set(), run, maxBytes)
   const inGit = new Set(fromGit.map(chain => chain.slug))
   const files = workingTreeChains(info, maxBytes).filter(chain => !inGit.has(chain.slug))
-  const chains = [...fromGit, ...files]
-    .sort((a, b) => ORDER[a.status] - ORDER[b.status] || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, MAX_CHAINS)
+  const ordered = [...fromGit, ...files].sort((a, b) => ORDER[a.status] - ORDER[b.status] || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+  // Whole chains are kept in order until the edge budget is spent; the first one is always kept.
+  const chains = []
+  let edges = 0
+  for (const chain of ordered.slice(0, MAX_CHAINS)) {
+    edges += chain.todos.reduce((sum, todo) => sum + todo.needs.length, 0)
+    if (chains.length > 0 && edges > maxEdges) break
+    chains.push(chain)
+  }
+  const truncated = chains.length < ordered.length
 
   const rootName = path.basename(info.root)
   const infos = new Map()
@@ -460,5 +469,5 @@ export const readChains = async ({ cwd, sessions = [], run = defaultRun, maxByte
     chain.todoSessions = Object.fromEntries(byTodo)
   }
 
-  return { repo: info.root, branch: info.branch, chains }
+  return { repo: info.root, branch: info.branch, chains, ...(truncated ? { truncated: true } : {}) }
 }

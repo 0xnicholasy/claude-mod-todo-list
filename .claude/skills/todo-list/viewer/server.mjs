@@ -27,6 +27,7 @@ export const MAX_FILE_BYTES = 512 * 1024
 export const INACTIVE_AFTER_MS = 6 * 60 * 60 * 1000
 export const HIDE_AFTER_MS = 24 * 60 * 60 * 1000
 export const DELETE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
+export const ABANDON_AFTER_MS = 30 * 24 * 60 * 60 * 1000
 export const IDLE_EXIT_MS = 30 * 60 * 1000
 export const MAX_CLIENTS = 20
 export const DEFAULT_ACCENT = '#d97757'
@@ -34,6 +35,8 @@ export const DEFAULT_ACCENT = '#d97757'
 // server that reports another one, so an old read-only server never keeps serving the builder page.
 export const PROTOCOL = 5
 export const MAX_BODY_BYTES = 64 * 1024
+// How long an oversized request's socket stays open after the 413 so the client can read it.
+const CLOSE_GRACE_MS = 200
 export const MAX_OPS = 50
 export const MAX_DETAIL = 2000
 export const MAX_DONE_WHEN = 400
@@ -208,14 +211,17 @@ export const stateOf = (record, now) => {
   return now - record.updatedAt > INACTIVE_AFTER_MS ? 'inactive' : 'live'
 }
 
-// Splits records into what to show (with `state`) and what to delete. By age of updatedAt, ended or not:
-// hidden after a day, deleted after a week.
+// Splits records into what to show (with `state`) and what to delete. By age of updatedAt: anything is
+// hidden after a day; an ended session is deleted after a week. A session that never ended is kept for 30
+// days, since an idle live one and a crashed one look the same, then deleted as abandoned.
+export const isAbandoned = (record, now) => now - record.updatedAt > ABANDON_AFTER_MS
+
 export const filterSessions = (records, now) => {
   const show = []
   const remove = []
   for (const record of records) {
     const age = now - record.updatedAt
-    if (age > DELETE_AFTER_MS) remove.push(record)
+    if ((age > DELETE_AFTER_MS && record.ended === true) || isAbandoned(record, now)) remove.push(record)
     else if (age <= HIDE_AFTER_MS) show.push({ ...record, state: stateOf(record, now) })
   }
 
@@ -374,12 +380,10 @@ export const createSessionStore = dir => {
       }
       const { show, remove } = filterSessions(parsed.map(entry => entry.record), now)
       if (remove.length > 0) {
-        for (const entry of parsed.filter(item => remove.includes(item.record))) {
-          try {
-            fs.unlinkSync(entry.file)
-          } catch {
-            // Already gone.
-          }
+        // Both removers re-read the snapshot, so a session resumed or written since the parse is spared.
+        for (const record of remove) {
+          if (record.ended === true) removeEndedSession(dir, record.sessionId)
+          else removeAbandonedSession(dir, record.sessionId, now)
         }
         cachedSignature = null
       }
@@ -453,9 +457,7 @@ export const readEndedSnapshot = (dir, id) => {
 // the re-read and the first unlink (microseconds) loses its snapshot until the mod writes it again.
 // The edit counter is kept: should the session be resumed while this server
 // runs, its seq keeps rising past what the mod applied. `read` is injectable for tests.
-export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
-  const session = read(dir, id)
-  if (session === null || session.sessionId !== id || session.ended !== true) return false
+const unlinkSession = (dir, id) => {
   for (const file of [path.join(dir, `${id}.json`), inboxFile(dir, id), ackFile(dir, id)]) {
     try {
       fs.unlinkSync(file)
@@ -463,6 +465,23 @@ export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
       // Already gone.
     }
   }
+}
+
+export const removeEndedSession = (dir, id, read = readEndedSnapshot) => {
+  const session = read(dir, id)
+  if (session === null || session.sessionId !== id || session.ended !== true) return false
+  unlinkSession(dir, id)
+
+  return true
+}
+
+// Deletes a session that never ended and has not written for ABANDON_AFTER_MS (a crash or a killed
+// terminal), with its inbox and ack files, and returns true. Like removeEndedSession it re-reads the
+// snapshot first: a session that wrote since the caller's check is spared and false is returned.
+export const removeAbandonedSession = (dir, id, now, read = readEndedSnapshot) => {
+  const session = read(dir, id)
+  if (session === null || session.sessionId !== id || !isAbandoned(session, now)) return false
+  unlinkSession(dir, id)
 
   return true
 }
@@ -611,13 +630,25 @@ export const startServer = ({
       let size = 0
       let over = false
       req.on('data', chunk => {
+        if (over) return
         size += chunk.length
-        if (size > MAX_BODY_BYTES) over = true
-        else chunks.push(chunk)
+        if (size <= MAX_BODY_BYTES) {
+          chunks.push(chunk)
+
+          return
+        }
+        // Answer at once and stop reading. Closing the socket with unread data resets the connection and can drop
+        // the 413 before the client reads it, so there is no Connection: close here: the paused request keeps the
+        // socket open and it is destroyed a moment after the 413 has gone out.
+        over = true
+        chunks.length = 0
+        req.pause()
+        res.once('finish', () => setTimeout(() => req.destroy(), CLOSE_GRACE_MS).unref())
+        fail(413, 'Body too large')
       })
       req.on('error', () => {})
       req.on('end', () => {
-        if (over) return fail(413, 'Body too large', { Connection: 'close' })
+        if (over) return undefined
         let body
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -745,7 +776,7 @@ export const startServer = ({
         const session = shown.find(item => item.sessionId === id)
         if (session === undefined) return json(404, { error: 'Unknown session' })
 
-        return readChains({ cwd: session.cwd, sessions: shown, sessionId: id, maxBytes: MAX_FILE_BYTES }).then(
+        return readChains({ cwd: session.cwd, sessions: shown, maxBytes: MAX_FILE_BYTES }).then(
           result => json(200, result),
           () => json(500, { error: 'Could not read chains' }),
         )

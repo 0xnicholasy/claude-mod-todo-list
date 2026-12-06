@@ -197,6 +197,25 @@ test('discovery: a plan only in a branch ref is a git source, a working-tree fil
   assert.equal(viaFile.chains[0].sessionTodo, null)
 })
 
+test('chains past the edge budget are dropped whole, the first is kept, and the answer says truncated', async () => {
+  const root = temp('chains-repo-')
+  git(root, 'init', '-b', 'main')
+  for (const slug of ['a', 'b', 'c']) {
+    fs.mkdirSync(path.join(root, 'docs', slug), { recursive: true })
+    fs.writeFileSync(path.join(root, 'docs', slug, 'TODO.md'), FIXTURE)
+  }
+  const all = await readChains({ cwd: root, sessions: [] })
+  assert.deepEqual(all.chains.map(chain => chain.slug), ['a', 'b', 'c'])
+  assert.equal(all.truncated, undefined)
+  const each = all.chains[0].todos.reduce((sum, todo) => sum + todo.needs.length, 0)
+  assert.ok(each > 0)
+  const capped = await readChains({ cwd: root, sessions: [], maxEdges: each * 2 })
+  assert.deepEqual(capped.chains.map(chain => chain.slug), ['a', 'b'])
+  assert.equal(capped.truncated, true)
+  assert.deepEqual((await readChains({ cwd: root, sessions: [], maxEdges: 0 })).chains.map(chain => chain.slug), ['a'])
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
 test('the feat/<slug> ref wins over a working-tree copy, which counts only without a ref', async () => {
   const root = makeRepo()
   git(root, 'switch', '-c', 'feat/demo-t01', 'feat/demo')
