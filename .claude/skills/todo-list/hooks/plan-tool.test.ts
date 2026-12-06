@@ -146,6 +146,15 @@ test('applyPlanOp runs set, add, update, remove and show against the plan', () =
   expect(show.text).toBe(formatForModel(rem.plan))
 })
 
+test('the update result names the next step with the owner tag and note its tree line carries', () => {
+  const set = built(setPlan(emptyPlan(), 'T', [{ title: 'A' }, { title: 'Mine', owner: 'user' }], 1))
+  const r = applyPlanOp(set, parsed({ op: 'update', updates: [{ id: '1', status: 'completed' }] }), 2)
+  expect('text' in r && r.text).toBe('Updated: 1 completed. Plan 1/2 done; next: 2 [pending] (owner: user) Mine')
+  const started = built(updateNodes(set, [{ id: '1', status: 'completed' }, { id: '2', note: 'now' }], 2))
+  const r2 = applyPlanOp(started, parsed({ op: 'update', updates: [{ id: '2', note: 'now' }] }), 3)
+  expect('text' in r2 && r2.text).toContain('next: 2 [pending] (owner: user) Mine (now)')
+})
+
 test('formatForModel prints a finished subtree as one line with a count and keeps unfinished steps whole', () => {
   const set = built(setPlan(emptyPlan(), 'T', [{ title: 'Done group', children: [{ title: 'a' }, { title: 'b' }] }, { title: 'Open group', children: [{ title: 'c' }, { title: 'd' }] }], 1))
   const done = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'skipped' }, { id: '2.1', status: 'in_progress' }], 2))
@@ -171,7 +180,7 @@ test('a finished subtree with a skipped step that has a note stays listed, and s
 test('the update result names the next step with its how and done-when, and blocked steps when none is ready', () => {
   const set = built(setPlan(emptyPlan(), 'T', [{ title: 'A' }, { title: 'B', detail: 'do it', doneWhen: 'it is done' }, { title: 'C' }], 1))
   const r = applyPlanOp(set, parsed({ op: 'update', updates: [{ id: '1', status: 'completed' }] }), 2)
-  expect('text' in r && r.text).toBe('Updated: 1 completed. Plan 1/3 done; next: 2 B\n  how: do it\n  done when: it is done')
+  expect('text' in r && r.text).toBe('Updated: 1 completed. Plan 1/3 done; next: 2 [pending] B\n  how: do it\n  done when: it is done')
   const blocked = built(updateNodes(set, [{ id: '1', status: 'completed' }, { id: '2', status: 'blocked', note: 'x' }], 2))
   const r2 = applyPlanOp(blocked, parsed({ op: 'update', updates: [{ id: '3', status: 'blocked', note: 'y' }] }), 3)
   expect('text' in r2 && r2.text).toBe('Updated: 1 blocked. Plan 1/3 done; no step ready; 2 blocked: 2, 3')

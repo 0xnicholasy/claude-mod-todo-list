@@ -179,6 +179,15 @@ test('H16: a batch older than a day is not applied', () => {
   expect(applyBatch(plan, { seq: 1, at: 1000, baseRev: 1, ops: op }, 1000 + day).ok).toBe(true)
 })
 
+test('a batch with a negative or non-finite time is answered as too old', () => {
+  const plan = base()
+  const op = [{ op: 'update', id: '1', patch: { title: 'x' } }]
+  const tooOld = { ok: false, error: 'Edit too old' }
+  expect(applyBatch(plan, { seq: 1, at: -1, baseRev: 1, ops: op }, 1000)).toEqual(tooOld)
+  expect(applyBatch(plan, { seq: 1, at: Number.NEGATIVE_INFINITY, baseRev: 1, ops: op }, 1000)).toEqual(tooOld)
+  expect(applyBatch(plan, { seq: 1, at: Number.NaN, baseRev: 1, ops: op }, 1000)).toEqual(tooOld)
+})
+
 test('the user may remove a step Claude cannot', () => {
   const owned = commit(emptyPlan(), okPlan(setPlan(emptyPlan(), 'P', [{ title: 'Mine', owner: 'user' }], 1)), 'claude', 1)
   expect(applyBatch(owned, batch([{ op: 'remove', id: '1' }]), 2).ok).toBe(true)
