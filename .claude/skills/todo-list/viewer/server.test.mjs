@@ -194,7 +194,7 @@ test('the login flow: no cookie is 401, a one-time ?c= sets a random session coo
   const wrong = await request(running.port, '/?c=nope')
   assert.equal(wrong.status, 401)
   assert.equal(wrong.headers['set-cookie'], undefined)
-  assert.match(wrong.body, /Open the viewer with \/todo web/)
+  assert.match(wrong.body, /Open the viewer with \/todo web or the Open button in the Plan pane/)
   // The old ?t= login and the master as a code are not accepted.
   assert.equal((await request(running.port, `/?t=${MASTER}`)).status, 401)
   assert.equal((await request(running.port, `/?c=${MASTER}`)).status, 401)

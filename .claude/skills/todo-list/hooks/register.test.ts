@@ -1,4 +1,4 @@
-import type { CommandRunInput, EngineInterface, On } from 'claude-code'
+import type { CommandRunInput, EngineInterface, On, UiCopyResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { denyText } from './gate'
@@ -291,7 +291,7 @@ test('/todo opens the pane with the dock width and a row count that fits the pla
   // An empty plan is one line, clamped up to 6; the 3-leaf plan's tree is 7 lines.
   expect(asked).toEqual([
     { rows: 6, columns: 56 },
-    { rows: 7, columns: 56 },
+    { rows: 8, columns: 56 },
   ])
 })
 
@@ -312,7 +312,7 @@ test('/todo closes an open pane first so the open asks for the height the plan w
   })
   await $.tool.call(SET)
   await $.command.run(todo(''))
-  expect(calls).toEqual(['close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8'])
 })
 
 test('/todo adds the fullscreen tip only on a wide main-screen layout', async ($, on) => {
@@ -1336,9 +1336,9 @@ test('a render at a new viewport size closes and re-opens the pane once with the
   const calls = recordPane(on, true)
   await $.tool.call(SET)
   await drawAt($, 120, 20)
-  expect(calls).toEqual(['close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8'])
   await drawAt($, 120, 45)
-  expect(calls).toEqual(['close todo', 'open todo 7', 'close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8', 'close todo', 'open todo 8'])
 })
 
 test('a render at the same viewport size twice re-opens nothing the second time', async ($, on) => {
@@ -1561,6 +1561,125 @@ test('/todo web says Node.js is missing only when both runtimes are missing', as
   env = { CLAUDE_CONFIG_DIR: '/cfg' }
   runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
   expect((await $.command.run(todo('web'))).text).toBe('Node.js was not found on PATH; install Node 18+ to use /todo web.')
+})
+
+// Mounts the pane on the terminal, so a test can find the footer's elements and press them.
+const mountPane = ($: Engine, bodyRows = 20, view: { agentId?: string } = {}) =>
+  $.ui.mount({
+    plugin: 'todo-list',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'todo',
+    viewport: { columns: 100, rows: 40 },
+    props: { title: 'Plan', isFocused: false, bodyColumns: 80, placement: 'inline', scroll: { offset: 0, bodyRows }, view },
+  })
+
+// Records what the footer's presses copy and toast.
+const recordPress = (on: On): { copied: string[]; toasts: string[]; copyResult: UiCopyResult } => {
+  const out: { copied: string[]; toasts: string[]; copyResult: UiCopyResult } = {
+    copied: [],
+    toasts: [],
+    copyResult: { isCopied: true },
+  }
+  on('ui.copy', async (_$, e) => {
+    out.copied.push(e.text)
+
+    return { value: out.copyResult }
+  })
+  on('ui.toast', async (_$, e) => {
+    out.toasts.push(e.text)
+
+    return { value: undefined }
+  })
+
+  return out
+}
+
+test('the pane footer takes one row from the tree and keeps the current step visible', async ($, on) => {
+  setup(on)
+  const leaves = Array.from({ length: 17 }, (_, i) => ({ title: `Leaf ${i + 1}` }))
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Big plan', nodes: [{ title: 'First', children: leaves }] })
+  await $.tool.call({ tool: TOOL, op: 'update', updates: [{ id: '1.17', status: 'in_progress' }] })
+  const ui = await mountPane($, 6)
+  expect(await ui.find({ key: 'viewer-open' })).toBeDefined()
+  expect(await ui.find({ key: 'viewer-copy' })).toBeUndefined()
+  expect(await ui.find({ text: 'Leaf 17' })).toBeDefined()
+  const rows = (await ui.findAll({ type: 'Text' })).filter(t => t.props.wrap === 'truncate-end')
+  expect(rows).toHaveLength(5)
+})
+
+test('Open in the pane footer starts the viewer and opens the browser, then Copy copies a fresh login link', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(commands.some(c => c[0] === 'node' && c.includes('--ensure'))).toBe(true)
+  expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
+  expect(rec.toasts).toEqual([])
+  // The port is known now, so the footer shows the address and Copy, and never the login code.
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:47390/ })).toBeDefined()
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
+  expect(JSON.stringify(await ui.drawn())).not.toContain('?c=')
+  await ui.press({ key: 'viewer-copy' })
+  expect(rec.copied).toEqual([TOKEN_URL])
+  expect(rec.toasts).toEqual(['Login link copied; it works once, within 2 minutes.'])
+})
+
+test('Open in the pane footer says so when the browser did not open, without the login link', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  runFails = { open: 'spawn open ENOENT' }
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(rec.toasts).toEqual(['The viewer is running, but the browser did not open. Press c to copy a login link.'])
+})
+
+test('Open in the pane footer toasts why the viewer did not start', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(rec.toasts).toEqual(['Node.js was not found on PATH; install Node 18+ to use /todo web.'])
+})
+
+test('Copy in the pane footer toasts the reason a copy did not take', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const rec = recordPress(on)
+  rec.copyResult = { isCopied: false, reason: 'no-clipboard' }
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  await ui.press({ key: 'viewer-copy' })
+  expect(rec.toasts).toEqual(['Could not copy the login link: this terminal has no clipboard tool.'])
+})
+
+test('the pane footer is not drawn in a subagent view or a body under 3 rows', async ($, on) => {
+  setup(on)
+  await $.tool.call(SET)
+  const cases: Array<[number, { agentId?: string }, boolean]> = [
+    [20, { agentId: 'agent-1' }, false],
+    [2, {}, false],
+    [3, {}, true],
+  ]
+  for (const [bodyRows, view, drawn] of cases) {
+    const ui = await mountPane($, bodyRows, view)
+    expect((await ui.find({ key: 'viewer-open' })) !== undefined).toBe(drawn)
+    await ui.unmount()
+  }
+})
+
+test('the pane footer is not drawn when webViewer is off', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  await $.tool.call(SET)
+  const ui = await mountPane($)
+  expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
 })
 
 test('overlapping snapshot writes and the tombstone settle on the tombstone with the latest plan', async ($, on) => {
