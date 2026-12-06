@@ -1,18 +1,65 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { resumeCommand, sessionColor, sessionLabel, sessionLink, shortId } from './sessions.mjs'
+import { resumeCommand, SESSION_PALETTE, sessionColor, sessionLabel, sessionLink, shortId } from './sessions.mjs'
 
 test('sessionColor is deterministic and a #rrggbb string', () => {
   assert.equal(sessionColor('abc123'), sessionColor('abc123'))
   assert.match(sessionColor('abc123'), /^#[0-9a-f]{6}$/)
   assert.match(sessionColor(''), /^#[0-9a-f]{6}$/)
+  assert.equal(sessionColor('abc123', true), sessionColor('abc123', true))
 })
 
-test('different ids get different colours and spread around the wheel', () => {
-  assert.notEqual(sessionColor('session-a'), sessionColor('session-b'))
+const hueOf = hex => {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+  const max = Math.max(r, g, b)
+  const delta = max - Math.min(r, g, b)
+  if (delta === 0) return 0
+  const hue = max === r ? ((g - b) / delta) % 6 : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4
+
+  return (hue * 60 + 360) % 360
+}
+
+const luminance = hex => {
+  const [r, g, b] = [1, 3, 5].map(i => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255
+
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  })
+
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+const contrast = (a, b) => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+// A small palette collides by design; the session name and short id still tell sessions apart.
+test('every colour comes from the palette and the ids use a spread of it', () => {
   const ids = Array.from({ length: 40 }, (_, i) => `id-${i}`)
-  const colours = new Set(ids.map(sessionColor))
-  assert.ok(colours.size >= 30, `only ${colours.size} distinct colours`)
+  for (const dark of [false, true]) {
+    const allowed = new Set(SESSION_PALETTE.map(tone => (dark ? tone.dark : tone.light)))
+    const used = new Set(ids.map(id => sessionColor(id, dark)))
+    for (const colour of used) assert.ok(allowed.has(colour), `${colour} is not in the palette`)
+    assert.ok(used.size >= 10, `only ${used.size} palette entries used`)
+  }
+})
+
+test('no palette colour is purple, violet or magenta', () => {
+  for (const tone of SESSION_PALETTE) {
+    for (const colour of [tone.light, tone.dark]) {
+      const hue = hueOf(colour)
+      assert.ok(hue < 255 || hue > 335, `${colour} has hue ${hue}`)
+    }
+  }
+})
+
+test('dark variants read on the dark canvas and light variants on white', () => {
+  for (const tone of SESSION_PALETTE) {
+    assert.ok(contrast(tone.dark, '#0e0e10') >= 4.5, `${tone.dark} contrast ${contrast(tone.dark, '#0e0e10')}`)
+    assert.ok(contrast(tone.light, '#ffffff') >= 3, `${tone.light} contrast ${contrast(tone.light, '#ffffff')}`)
+  }
 })
 
 test('shortId is the first 8 characters', () => {
