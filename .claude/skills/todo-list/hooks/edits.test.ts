@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { commit } from './approval'
-import { ackText, applyBatch, editNote, emptyAck, parseAck, parseInbox, pickNew, withResult } from './edits'
+import { ackText, applyBatch, changesCut, editNote, emptyAck, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { BatchOutcome, InboxBatch } from './edits'
 import { emptyPlan, setPlan } from './plan'
 import type { Plan } from './plan'
@@ -183,3 +183,8 @@ const okPlan = (r: ReturnType<typeof setPlan>): Plan => {
 
   return r.plan
 }
+
+test('changesCut is true only when the change list is longer than the note carries', () => {
+  expect(changesCut(['set status of 1 to completed'])).toBe(false)
+  expect(changesCut(Array.from({ length: 80 }, (_, i) => `set status of ${i} to completed`))).toBe(true)
+})

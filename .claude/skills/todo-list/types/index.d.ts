@@ -133,6 +133,7 @@ declare module 'claude-code' {
       accentOverride: string | null
       firstPromptOpen: 'idle' | 'armed' | 'done'
       planTool: { name: string | null; offered: boolean }
+      sentPlan: string | null
       snapshot: {
         dir: string | null
         sessionId: string | null

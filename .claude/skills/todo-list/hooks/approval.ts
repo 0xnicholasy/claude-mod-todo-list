@@ -154,5 +154,8 @@ export const approvalWaitText = (webViewer: boolean, empty = false): string =>
 
 export const DRAFT_TOOL_NOTE = approvalWaitText(true)
 
-export const approvedPromptText = (rev: number, planText: string): string =>
-  `I approved the plan (rev ${rev}) in the workflow builder. Start the work now and follow it.\n\n${planText}`
+export const approvedPromptText = (rev: number, planText: string): string => {
+  const head = `I approved the plan (rev ${rev}) in the workflow builder. Start the work now and follow it.`
+
+  return planText === '' ? head : `${head}\n\n${planText}`
+}

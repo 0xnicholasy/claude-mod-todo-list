@@ -177,20 +177,37 @@ const recordRows = (on: On): Array<{ type: string; content: string }> => {
   return rows
 }
 
-test('turn.start appends the plan as a user row, and nothing for an empty plan', async ($, on) => {
+test('turn.start appends the plan as a user row only when the model does not hold it, and nothing for an empty plan', async ($, on) => {
   const { logs } = setup(on)
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('store.get', async () => ({ value: undefined }))
   on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  let skipNext = false
+  on('session.compact', async (_$, e) => (skipNext ? { skip: 'vetoed' } : { messages: e.messages }))
   const rows = recordRows(on)
   await $.turn.start({ text: 'hello', turnId: 't1' })
   expect(rows).toEqual([])
+  // The set result already gave the model the tree, so the next prompt adds nothing.
   await $.tool.call(SET)
   await $.turn.start({ text: 'continue', turnId: 't2' })
+  expect(rows).toEqual([])
+  // After a compaction the model may not hold it: the next prompt resends it once.
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'again', turnId: 't3' })
   expect(rows).toHaveLength(1)
   expect(rows[0]?.type).toBe('user')
   expect(rows[0]?.content).toContain(`update it with ${TOOL}`)
   expect(rows[0]?.content).toContain('1.2 [pending] Write')
+  await $.turn.start({ text: 'and again', turnId: 't4' })
+  expect(rows).toHaveLength(1)
+  // A precompute installs nothing and a skip changes nothing: the model still holds the plan.
+  await $.session.compact({ trigger: 'precompute', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after precompute', turnId: 't5' })
+  expect(rows).toHaveLength(1)
+  skipNext = true
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after skip', turnId: 't6' })
+  expect(rows).toHaveLength(1)
   // The prompt itself no longer carries the plan.
   const out = await $.prompt.submit({ text: 'continue', wait: false, origin: USER })
   expect(out.context ?? []).toEqual([])

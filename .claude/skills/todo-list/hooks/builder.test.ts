@@ -175,6 +175,69 @@ test('a batch from the viewer is applied, acked, and Claude is told what the use
   expect(note).toContain('changed how of 1')
 })
 
+test('an edit that the change list fully names omits the tree; a structural edit or an unknown plan sends it', async ($, on) => {
+  const w = await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call(SET)
+  w.rows.length = 0
+  await send(w, 1, [{ op: 'update', id: '1', patch: { status: 'in_progress' } }])
+  expect(w.rows.join('\n')).toContain('set status of 1 to in_progress')
+  expect(w.rows.join('\n')).not.toContain('Current plan')
+  w.rows.length = 0
+  await send(w, 2, [{ op: 'add', parent: null, node: { title: 'Ship it' } }])
+  expect(w.rows.join('\n')).toContain('Current plan')
+  expect(w.rows.join('\n')).toContain('Ship it')
+})
+
+// A test using this registers on('session.compact', ...) before start.
+const compact = async ($: Engine): Promise<void> => {
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+}
+
+test('after a compaction a status-only viewer edit sends the tree, because the model no longer holds the plan', async ($, on) => {
+  on('session.compact', async (_$, e) => ({ messages: e.messages }))
+  const w = await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call(SET)
+  await compact($)
+  w.rows.length = 0
+  await send(w, 1, [{ op: 'update', id: '2', patch: { status: 'blocked' } }])
+  expect(w.rows.join('\n')).toContain('set status of 2 to blocked')
+  expect(w.rows.join('\n')).toContain('Current plan')
+  // The note carried the tree, so the next status-only edit is short again.
+  w.rows.length = 0
+  await send(w, 2, [{ op: 'update', id: '2', patch: { status: 'pending' } }])
+  expect(w.rows.join('\n')).not.toContain('Current plan')
+})
+
+test('after a compaction a plan tool update answers with the full tree, then with the short line', async ($, on) => {
+  on('session.compact', async (_$, e) => ({ messages: e.messages }))
+  await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call(SET)
+  const update = { tool: TOOL, op: 'update', updates: [{ id: '1', status: 'in_progress' }] }
+  expect(String((await $.tool.call(update)).result)).not.toContain('2 [pending]')
+  await compact($)
+  const full = String((await $.tool.call({ ...update, updates: [{ id: '1', status: 'completed' }] })).result)
+  expect(full).toContain('2 [pending] (owner: user) Build')
+  const short = String((await $.tool.call({ ...update, updates: [{ id: '2', status: 'in_progress' }] })).result)
+  expect(short).not.toContain('1 [completed]')
+})
+
+test('a viewer edit that reopens a step inside a collapsed finished subtree sends the tree', async ($, on) => {
+  const w = await start($, on)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const nodes = [{ title: 'Group', children: [{ title: 'Part A' }, { title: 'Part B' }] }, { title: 'Next', children: [{ title: 'Part C' }] }]
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Nested', nodes })
+  await $.tool.call({ tool: TOOL, op: 'update', updates: [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'completed' }, { id: '2.1', status: 'in_progress' }] })
+  expect(await show($)).toContain('2 finished sub-steps hidden')
+  w.rows.length = 0
+  await send(w, 1, [{ op: 'update', id: '1.2', patch: { status: 'pending' } }])
+  expect(w.rows.join('\n')).toContain('set status of 1.2 to pending')
+  expect(w.rows.join('\n')).toContain('Current plan')
+  expect(w.rows.join('\n')).toContain('1.2 [pending] Part B')
+})
+
 test('the viewer approving applies only with the current rev, and a stale rev is refused in the ack', async ($, on) => {
   const w = await start($, on)
   await $.tool.call(SET)
@@ -184,9 +247,8 @@ test('the viewer approving applies only with the current rev, and a stale rev is
   await send(w, 2, [{ op: 'approve', rev: 1 }])
   expect(ackOf(w).results.at(-1)).toEqual({ seq: 2, ok: true })
   expect((await $.tool.call(EDIT)).result).toBe('edited')
-  // Idle at approval: Claude starts by a prompt that carries the plan.
-  expect(w.submitted[0]).toContain('I approved the plan (rev 1)')
-  expect(w.submitted[0]).toContain('1 [pending] Design')
+  // Idle at approval: Claude starts by a prompt. It holds the plan from its set call, so the prompt does not repeat it.
+  expect(w.submitted[0]).toBe('I approved the plan (rev 1) in the workflow builder. Start the work now and follow it.')
 })
 
 test('an approval while Claude is working is a note, not a new prompt', async ($, on) => {
@@ -199,12 +261,11 @@ test('an approval while Claude is working is a note, not a new prompt', async ($
   expect(w.rows.join('\n')).toContain('I approved the plan (rev 1)')
 })
 
-test('a message from the viewer reaches Claude with the plan', async ($, on) => {
+test('a message from the viewer reaches Claude without the plan it already holds', async ($, on) => {
   const w = await start($, on)
   await $.tool.call(SET)
   await send(w, 1, [{ op: 'message', text: 'skip the tests' }])
-  expect(w.submitted[0]).toMatch(/^Message from the workflow builder: skip the tests\n\n/)
-  expect(w.submitted[0]).toContain('Design')
+  expect(w.submitted[0]).toBe('Message from the workflow builder: skip the tests')
 })
 
 test('one invalid op rejects the whole batch and the plan is unchanged', async ($, on) => {
