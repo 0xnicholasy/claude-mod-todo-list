@@ -51,6 +51,22 @@ test('a cycle does not hang and the closing edge is flagged', () => {
   assert.equal(self.edges.length, 0)
 })
 
+test('a back edge between ranks runs around the boxes instead of through them', () => {
+  const layout = layoutChain([todo('A', ['B']), todo('B', ['C']), todo('C', ['A']), todo('D', ['A'])], measure)
+  const backs = layout.edges.filter(e => e.back === true)
+  assert.ok(backs.some(e => rank(layout, e.from) !== rank(layout, e.to)))
+  for (const edge of backs) {
+    const others = layout.boxes.filter(b => b.id !== edge.from && b.id !== edge.to)
+    for (let i = 1; i < edge.points.length; i += 1) {
+      const [ax, ay] = edge.points[i - 1]
+      const [bx, by] = edge.points[i]
+      const [x0, x1, y0, y1] = [Math.min(ax, bx), Math.max(ax, bx), Math.min(ay, by), Math.max(ay, by)]
+      for (const b of others) assert.ok(x1 < b.x || x0 > b.x + b.w || y1 < b.y || y0 > b.y + b.h, `${edge.from}>${edge.to} crosses ${b.id}`)
+    }
+    assert.ok(edge.points.every(([x]) => x <= layout.width))
+  }
+})
+
 test('unknown needs are ignored', () => {
   const layout = layoutChain([todo('T01', ['T99']), todo('T02', ['T01', 'NOPE'])], measure)
   assert.equal(layout.edges.length, 1)

@@ -14,6 +14,10 @@ export const BOX_GAP = 24
 export const MARGIN = 32
 export const TITLE_LINES = 2
 const MAX_TODOS = 300
+// Back edges between ranks run along lanes right of the widest rank; MARGIN leaves room for all of them.
+const LANE_GAP = 8
+const LANE_STEP = 6
+const MAX_LANES = 4
 
 const titleLinesOf = (title, measure) => {
   const inner = BOX_WIDTH - PAD_X * 2
@@ -126,9 +130,12 @@ export const layoutChain = (rawTodos, measure) => {
   })
 
   // An edge leaves the bottom centre of a todo and enters the top centre of the one that needs it.
-  // Between todos of one rank (a cycle) it dips below the rank and comes back up into the bottom.
+  // Between todos of one rank (a cycle) it dips below the rank and comes back up into the bottom. A back edge between
+  // ranks drops into the gap under its source, runs along a lane right of the widest rank and enters the target from
+  // the gap above it, so it crosses no box.
   const needed = new Set(todos.filter(todo => !everyone.has(todo.id)).flatMap(todo => needsOf.get(todo.id)))
   const edges = []
+  let lanes = 0
   const addEdge = (from, to) => {
     const a = at.get(from)
     const b = at.get(to)
@@ -137,8 +144,17 @@ export const layoutChain = (rawTodos, measure) => {
     const y1 = a.y + a.h
     const sameRank = rank.get(from) === rank.get(to)
     const mid = sameRank ? rowBottom[rank.get(from)] + RANK_GAP / 2 : b.y - RANK_GAP / 2
+    const isBack = back.has(`${from}>${to}`)
+    if (isBack && !sameRank) {
+      const lane = MARGIN + widest + LANE_GAP + LANE_STEP * (lanes % MAX_LANES)
+      lanes += 1
+      const down = rowBottom[rank.get(from)] + RANK_GAP / 2
+      edges.push({ from, to, points: [[x1, y1], [x1, down], [lane, down], [lane, mid], [x2, mid], [x2, b.y]], back: true })
+
+      return
+    }
     const points = [[x1, y1], [x1, mid], [x2, mid], [x2, sameRank ? b.y + b.h : b.y]]
-    edges.push(back.has(`${from}>${to}`) ? { from, to, points, back: true } : { from, to, points })
+    edges.push(isBack ? { from, to, points, back: true } : { from, to, points })
   }
   for (const todo of todos) {
     if (everyone.has(todo.id)) {
