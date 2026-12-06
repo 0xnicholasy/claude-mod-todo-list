@@ -2,6 +2,7 @@
 import type { CommandRunInput, On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
+import { MAX_INBOX_FILE_BYTES } from './edits'
 
 const TOOL = 'mcp__todo-list__plan' as const
 const DIR = '/cfg/todo-list/sessions'
@@ -428,4 +429,44 @@ test('H16: a non-interactive session or one with the viewer off cannot be edited
 test('H17: the sessions folder is created owner-only before the first snapshot write', async ($, on) => {
   const w = await start($, on)
   expect(w.commands).toContainEqual(['mkdir', '-m', '700', '-p', DIR])
+})
+
+test('a headless session is not gated by approval even when the settings sync throws at session start', async ($, on) => {
+  const w = world(on)
+  let failed = false
+  on('state.get', async (_$, e, next) => {
+    // A malformed value makes the first settings read (the sync at session start) throw; a hook that threw would be skipped.
+    if (e.key === 'settings' && !failed) {
+      failed = true
+
+      return { value: { value: null, version: 1 } }
+    }
+
+    return next(e)
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: false, surface: 'terminal' })
+  expect(failed).toBe(true)
+  expect(w.logs.some(line => line.includes('settings threw'))).toBe(true)
+  await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], outputStyle: null, traits: [], tools: ['Read', 'Edit', 'Bash', 'Agent', TOOL] })
+  await $.tool.call(SET)
+  expect((await $.tool.call(EDIT)).result).toBe('edited')
+})
+
+test('an inbox file over the size cap is not read, and is logged once', async ($, on) => {
+  const w = world(on)
+  let size = MAX_INBOX_FILE_BYTES + 1
+  on('fs.stat', async (_$, e) => {
+    if (e.path !== INBOX) throw new Error('ENOENT')
+
+    return { value: { kind: 'file', size, mtimeMs: 0, isLink: false } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  await send(w, 1, [{ op: 'add', parent: null, node: { title: 'Big' } }])
+  await w.clock.advance(3000)
+  expect(await show($)).not.toContain('Big')
+  expect(w.logs.filter(line => line.includes('inbox file is')).length).toBe(1)
+  size = MAX_INBOX_FILE_BYTES
+  await w.clock.advance(1000)
+  expect(await show($)).toContain('Big')
 })

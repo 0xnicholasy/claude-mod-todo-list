@@ -11,7 +11,9 @@ export const OPEN_LABEL = 'Open'
 export const COPY_HOTKEY = 'c'
 export const COPY_LABEL = 'Copy link'
 export const COPIED_TEXT = 'Login link copied; it works once, within 2 minutes.'
-export const NOT_OPENED_TEXT = 'The viewer is running, but the browser did not open. Press c to copy a login link.'
+// The keys work only while the pane has focus and Copy is dropped on a narrow pane, so the text names the
+// command that always works.
+export const NOT_OPENED_TEXT = 'The viewer is running, but the browser did not open. Run /todo web for the login link.'
 
 // The toast for a copy that did not take, by `UiCopyResult.reason`.
 // Keyed by plain string: `$.ui.copy` answers with more reasons than `UiCopyResult` lists (`unanswered`),
@@ -69,3 +71,7 @@ export const footerModel = (input: {
 
   return { address, showCopy }
 }
+
+// The rows to ask the host for on top of the tree: the footer's, but only when it will be drawn, so a
+// pane that draws no footer is not left with a blank row.
+export const footerRowsFor = (input: Parameters<typeof footerModel>[0]): number => (footerModel(input) === null ? 0 : FOOTER_ROWS)
