@@ -6,11 +6,12 @@
 //   --lock-vendor       record the sha256 of every file under vendor/ in package.json "codeRules.vendorSha256"
 //
 // Rules:
-//   no-emoji           no emoji in code files
+//   no-emoji           no emoji in code files (emoji-presentation characters; text symbols such as ▶ and ♥ stay allowed)
 //   any-unknown        every `any` / `unknown` type has a comment on its line or the line above (ratchet)
 //   no-suppression     no comment that switches off a TypeScript or ESLint check (ts ignore/nocheck/expect-error, eslint disable)
-//   module-state       no module-level mutable state in hooks/: top-level let/var, or a mutable Map/Set (ratchet)
-//   logic-tested       every hooks/*.ts module that declares a function has a hooks/*.test.ts beside it
+//   module-state       no module-level mutable state in hooks/: a top-level let/var, or a top-level const array, object,
+//                      Map or Set that the module mutates (push, set, add, delete, index assignment...) (ratchet)
+//   logic-tested       every module under hooks/ that declares a function, other than register.tsx, has a test beside it
 //   vendor-lock        vendored API declarations match their recorded sha256 (copied, never edited)
 //   scaffold           manifest, hooks.json, state contract, package scripts, tsconfig, .gitignore and CI match the claude-mods scaffold
 
@@ -41,12 +42,12 @@ const mod = skillDirs[0]
 const modDir = `.claude/skills/${mod}`
 
 const gitFiles = (...extra) =>
-  execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', ...extra], { cwd: root, encoding: 'utf8' })
-    .split('\n')
+  execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', ...extra], { cwd: root, encoding: 'utf8' })
+    .split('\0')
     .filter((f) => f && existsSync(path.join(root, f)))
 const files = gitFiles().filter((f) => !f.startsWith('vendor/') && !f.startsWith('node_modules/'))
 
-const CODE = /\.(ts|tsx|mts|cts|js|mjs|cjs|css|html|sh)$/
+const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|css|html|sh)$/
 const TS = /\.(ts|tsx|mts|cts)$/
 const codeFiles = files.filter((f) => CODE.test(f))
 const tsFiles = files.filter((f) => TS.test(f))
@@ -101,12 +102,46 @@ for (const f of tsFiles) {
   if (hits.length) anyUnknown[f] = hits
 }
 
-// module-state: top-level let/var, or a top-level const holding a Map/Set/WeakMap/WeakSet not typed Readonly.
-const MUTABLE = new Set(['Map', 'Set', 'WeakMap', 'WeakSet'])
+// module-state: top-level let/var, or a top-level const holding an array, object, Map, Set, WeakMap or WeakSet that the
+// module mutates. A constant lookup table is fine; a cache it pushes to is state.
+const MUTATING_METHODS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin', 'add', 'set', 'delete', 'clear'])
+const COLLECTIONS = new Set(['Map', 'Set', 'WeakMap', 'WeakSet', 'Array'])
+const unwrap = (e) => (e && (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isParenthesizedExpression(e) || ts.isTypeAssertionExpression(e)) ? unwrap(e.expression) : e)
+const isContainer = (e, sf) =>
+  !!e && (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e) ||
+    (ts.isNewExpression(e) && COLLECTIONS.has(e.expression.getText(sf))) ||
+    (ts.isCallExpression(e) && /^Object\.(create|fromEntries|assign)$/.test(e.expression.getText(sf))))
+const baseName = (e) => {
+  let x = e
+  while (x && (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isNonNullExpression(x) || ts.isParenthesizedExpression(x))) x = x.expression
+  return x && ts.isIdentifier(x) ? x.text : undefined
+}
+const ASSIGNMENTS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken, ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken])
+function mutatedNames(sf) {
+  const names = new Set()
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
+      const n = baseName(node.expression.expression)
+      if (n) names.add(n)
+    } else if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind) && !ts.isIdentifier(node.left)) {
+      const n = baseName(node.left)
+      if (n) names.add(n)
+    } else if (ts.isDeleteExpression(node) || ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && !ts.isIdentifier(node.operand))) {
+      const n = baseName(ts.isDeleteExpression(node) ? node.expression : node.operand)
+      if (n) names.add(n)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return names
+}
 const moduleState = {}
-const hookSources = tsFiles.filter((x) => x.startsWith(`${modDir}/hooks/`) && !/\.test\.tsx?$/.test(x) && !x.endsWith('.d.ts'))
+const isTest = (x) => /\.test\.[cm]?[jt]sx?$/.test(x)
+const hookSources = tsFiles.filter((x) => x.startsWith(`${modDir}/hooks/`) && !isTest(x) && !x.endsWith('.d.ts'))
 for (const f of hookSources) {
   const sf = parse(f)
+  const mutated = mutatedNames(sf)
   const hits = []
   for (const st of sf.statements) {
     if (!ts.isVariableStatement(st)) continue
@@ -114,10 +149,7 @@ for (const f of hookSources) {
     for (const d of st.declarationList.declarations) {
       const where = `${f}:${lineOf(sf, d.getStart(sf)) + 1} ${d.name.getText(sf)}`
       if (!isConst) hits.push(where)
-      else if (
-        d.initializer && ts.isNewExpression(d.initializer) && MUTABLE.has(d.initializer.expression.getText(sf)) &&
-        !(d.type && /^Readonly/.test(d.type.getText(sf)))
-      ) hits.push(where)
+      else if (ts.isIdentifier(d.name) && mutated.has(d.name.text) && isContainer(unwrap(d.initializer), sf)) hits.push(where)
     }
   }
   if (hits.length) moduleState[f] = hits
@@ -142,15 +174,19 @@ if (args.has('--update-baseline')) {
 }
 
 // logic-tested: modules under hooks/ that declare a function need a test beside them. register.tsx only wires hooks.
-for (const f of hookSources.filter((x) => /^[^/]+\.ts$/.test(x.slice(`${modDir}/hooks/`.length)))) {
+const FUNCTION_KINDS = new Set([ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.FunctionExpression, ts.SyntaxKind.ArrowFunction,
+  ts.SyntaxKind.MethodDeclaration, ts.SyntaxKind.Constructor, ts.SyntaxKind.GetAccessor, ts.SyntaxKind.SetAccessor])
+for (const f of hookSources.filter((x) => x !== `${modDir}/hooks/register.tsx`)) {
   let hasFunction = false
   const visit = (node) => {
-    if (ts.isFunctionLike(node)) hasFunction = true
+    if (FUNCTION_KINDS.has(node.kind)) hasFunction = true
     else ts.forEachChild(node, visit)
   }
   visit(parse(f))
-  const test = f.replace(/\.ts$/, '.test.ts')
-  if (hasFunction && !files.includes(test)) fail('logic-tested', f, `declares functions but has no ${path.basename(test)} beside it`)
+  const stem = f.replace(/\.[cm]?tsx?$/, '')
+  if (hasFunction && !['.test.ts', '.test.tsx'].some((ext) => files.includes(stem + ext))) {
+    fail('logic-tested', f, `declares functions but has no ${path.basename(stem)}.test.ts beside it`)
+  }
 }
 
 // vendor-lock
