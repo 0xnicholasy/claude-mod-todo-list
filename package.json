@@ -5,10 +5,29 @@
     "typecheck": "tsc -p tsconfig.json",
     "validate": "claude plugin validate .claude/skills/todo-list",
     "test": "claude plugin test .claude/skills/todo-list",
+    "lint:rules": "node scripts/check-rules.mjs",
     "test:viewer": "node --test .claude/skills/todo-list/viewer/*.test.mjs",
-    "check": "npm run validate && npm run typecheck && npm run test && npm run test:viewer"
+    "check": "npm run validate && npm run typecheck && npm run lint:rules && npm run test && npm run test:viewer"
   },
   "devDependencies": {
     "typescript": "^5.9.3"
+  },
+  "codeRules": {
+    "baseline": {
+      "any-unknown": {
+        ".claude/skills/todo-list/hooks/edits.test.ts": 2,
+        ".claude/skills/todo-list/hooks/edits.ts": 5,
+        ".claude/skills/todo-list/hooks/plan-tool.test.ts": 5,
+        ".claude/skills/todo-list/hooks/plan-tool.ts": 1,
+        ".claude/skills/todo-list/hooks/plan.test.ts": 1,
+        ".claude/skills/todo-list/hooks/post-tool.ts": 6,
+        ".claude/skills/todo-list/hooks/register.test.ts": 3,
+        ".claude/skills/todo-list/hooks/register.tsx": 4
+      },
+      "module-state": {}
+    },
+    "vendorSha256": {
+      "vendor/claude-code/claude-code.d.ts": "f2d524406706184512b0516dbfeb80eba253b9e6d64e05ded8ecf04b184eccba"
+    }
   }
 }
