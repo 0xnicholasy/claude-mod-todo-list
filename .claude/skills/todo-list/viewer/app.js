@@ -22,6 +22,17 @@ import('/keys.mjs')
     mountHelp()
   })
   .catch(() => {})
+// Pan limits load the same way: without bounds.mjs the canvas pans freely, as before.
+let clampView = view => view
+import('/bounds.mjs')
+  .then(module => {
+    clampView = module.clampView
+    // A view applied before the module loaded was not clamped: pull it in now.
+    if (chainShown) {
+      if (chainViews.has(chainViewKey)) applyChainView(chainViews.get(chainViewKey))
+    } else if (chart !== null && views.has(chart.view.sessionId)) applyView(views.get(chart.view.sessionId))
+  })
+  .catch(() => {})
 import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
 import {
   addAfterOp,
@@ -70,6 +81,10 @@ const GIVE_UP_MS = 30000
 const WAIT_FOR_ID_MS = 10000
 const HIDE_ACTIONS_MS = 220
 
+// Session colours come in a light and a dark variant; they follow the OS scheme.
+const darkScheme = window.matchMedia('(prefers-color-scheme: dark)')
+const colorOf = sessionId => sessionColor(sessionId, darkScheme.matches)
+
 const appEl = document.getElementById('app')
 const listEl = document.getElementById('list')
 const headEl = document.getElementById('head')
@@ -99,7 +114,6 @@ const views = new Map()
 const touched = new Set()
 let svgEl = null
 let viewportEl = null
-let patternEl = null
 let zoomByCurrent = null
 let currentFit = null
 // What the chart was drawn from: the displayed plan, its layout and the boxes by id.
@@ -476,16 +490,32 @@ const iconButton = (d, label, className, onClick) => {
   return node
 }
 
+// Room under the chart for the message composer.
+const COMPOSER_RESERVE = 72
+
+// The part of the canvas the drawing may fill: FIT_PADDING in from every edge, and clear of the composer.
+const canvasArea = () => {
+  const { width, height } = chartEl.getBoundingClientRect()
+
+  return {
+    left: FIT_PADDING,
+    width: width - FIT_PADDING * 2,
+    height,
+    top: FIT_PADDING,
+    bottom: height - FIT_PADDING - (composerEl.hidden ? 0 : COMPOSER_RESERVE),
+  }
+}
+
+// The one place a pan or zoom lands: the view is clamped so the frame cannot leave the canvas, and the
+// clamped value is stored so a drag past the limit does not go dead.
 const applyView = view => {
   // A pan or zoom moves the boxes under the editor: save what was typed.
   if (editing !== null) closeEditor(true)
-  viewportEl?.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`)
-  patternEl?.setAttribute('patternTransform', `translate(${view.x} ${view.y}) scale(${view.k})`)
+  const next = chart === null ? view : clampView(view, chart.layout, canvasArea())
+  if (chart !== null) views.set(chart.view.sessionId, next)
+  viewportEl?.setAttribute('transform', `translate(${next.x} ${next.y}) scale(${next.k})`)
   placeSelBar()
 }
-
-// Room under the chart for the message composer.
-const COMPOSER_RESERVE = 72
 
 // Scales the chart to fill the canvas with FIT_PADDING around it, never past 1x or under `floor` (FIT_MIN by default).
 const fitView = (layout, sessionId, floor = FIT_MIN) => {
@@ -930,11 +960,15 @@ const hideActions = () => {
 
 // The session's frame around the whole flowchart, labelled with its name and short id in its colour.
 const FRAME_INSET = 10
+const frameRect = (layout, dots) =>
+  svg('rect', { class: 'frame-fill', x: FRAME_INSET, y: FRAME_INSET, width: layout.width - FRAME_INSET * 2, height: layout.height - FRAME_INSET * 2, rx: 14, fill: `url(#${dots})` })
+
 const drawFrame = (view, layout) => {
   const frame = svg('g', { class: 'frame' })
   const label = svg('text', { class: 'frame-label', x: FRAME_INSET + 4, y: FRAME_INSET - 6 }, sessionLabel(view))
   label.append(svg('tspan', { class: 'frame-id', dx: 8 }, shortId(view.sessionId)))
   frame.append(
+    frameRect(layout, 'dots'),
     svg('rect', { class: 'frame-box', x: FRAME_INSET, y: FRAME_INSET, width: layout.width - FRAME_INSET * 2, height: layout.height - FRAME_INSET * 2, rx: 14 }),
     label,
   )
@@ -949,7 +983,6 @@ const drawChart = view => {
   chartEl.replaceChildren()
   svgEl = null
   viewportEl = null
-  patternEl = null
   zoomByCurrent = null
   currentFit = null
   chart = null
@@ -980,9 +1013,10 @@ const drawChart = view => {
   const defs = svg('defs')
   const marker = svg('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto' })
   marker.append(svg('path', { class: 'arrow', d: 'M0 0 L10 5 L0 10 z' }))
-  patternEl = svg('pattern', { id: 'dots', width: 16, height: 16, patternUnits: 'userSpaceOnUse' })
-  patternEl.append(svg('circle', { class: 'dot', cx: 1, cy: 1, r: 1 }))
-  defs.append(marker, patternEl)
+  // The dots fill the frame inside the panned group, so they pan and zoom with it and stop at its edge.
+  const pattern = svg('pattern', { id: 'dots', width: 16, height: 16, patternUnits: 'userSpaceOnUse' })
+  pattern.append(svg('circle', { class: 'dot', cx: 1, cy: 1, r: 1 }))
+  defs.append(marker, pattern)
   viewportEl = svg('g')
   viewportEl.append(drawFrame(view, layout))
   for (const box of layout.boxes.filter(b => b.kind === 'group')) viewportEl.append(drawGroup(box, byId.get(box.id)))
@@ -1006,7 +1040,7 @@ const drawChart = view => {
     viewportEl.append(actionsEl)
     attachHover()
   }
-  svgEl.append(svg('rect', { class: 'grid', width: '100%', height: '100%', fill: 'url(#dots)' }), defs, viewportEl)
+  svgEl.append(defs, viewportEl)
   chartEl.append(svgEl)
   if (!views.has(view.sessionId)) fitView(layout, view.sessionId)
   else applyView(views.get(view.sessionId))
@@ -1447,7 +1481,7 @@ const updateHead = view => {
   refs.notice.hidden = state.notice === ''
   const root = document.documentElement.style
   root.setProperty('--accent', view.accent)
-  root.setProperty('--session', sessionColor(view.sessionId))
+  root.setProperty('--session', colorOf(view.sessionId))
   const accentL = luminanceOf(view.accent)
   const darkContrast = (accentL + 0.05) / (0.0093 + 0.05)
   const whiteContrast = 1.05 / (accentL + 0.05)
@@ -1705,59 +1739,24 @@ const shortcutRows = group =>
     return row
   })
 
-// What each control does, as the code builds it. [group, [[control, what it does], ...]].
-const HELP_CONTROLS = [
-  ['Session list', [
-    ['Session row', 'Opens that session. Shows its state, name, last update, short id and steps done.'],
-    ['x on a row', 'Ended sessions only. Appears on hover or focus and removes the session.'],
-    ['Clear', 'In the Ended heading. Asks, then removes every ended session.'],
-  ]],
-  ['Header', [
-    ['Short id', 'Copies the command that resumes the session.'],
-    ['Link', 'Copies a link to this session.'],
-    ['Plan / Chain', 'Switches between the session plan and the ultraplan todo chain. Shown only when the session folder has a chain.'],
-    ['Remove', 'Ended sessions only. Removes the session.'],
-    ['Help', 'Opens this panel.'],
-    ['Plan title', 'Editable plans. Enter or leaving the field saves; Esc restores.'],
-    ['Awaiting approval, Approved', 'Show where the plan needs approval and where it has it.'],
-    ['Approve and start', 'Editable plans that wait for approval. Approves the plan.'],
-    ['Message Claude, Send', 'Editable plans. Sends a message to Claude.'],
-  ]],
-  ['Canvas', [
-    ['Zoom in, Zoom out, Fit to view', 'Top right of the plan and the chain. Fit scales the whole drawing to the canvas.'],
-    ['Add step after, Add sub-step, Delete step', 'Editable plans. Appear over an unselected step you point at.'],
-    ['Selection bar', 'Editable plans. Over the selected steps: set status, set owner (one step), add a step after or a sub-step (one step), delete. A step with sub-steps asks Delete or Keep first.'],
-    ['Marks on a step', 'Show a step added by Claude after approval, or edited by you.'],
-  ]],
-  ['Mouse, trackpad and touch', [
-    ['Drag empty canvas', 'Pans. On the chain, and on read-only plans, dragging a box pans too.'],
-    ['Wheel, pinch', 'Zooms at the pointer.'],
-    ['Sideways wheel, swipe, Shift + wheel', 'Pans left and right.'],
-    ['Click a step', 'Selects it and opens its panel. Click empty canvas to clear. On the chain, click a todo.'],
-    ['Shift + click', 'Editable plans. Adds a step to the selection or removes it.'],
-    ['Shift + drag empty canvas', 'Editable plans. Selects the steps inside the rectangle.'],
-    ['Drag a step', 'Editable plans. Moves it; a line shows where it will land.'],
-    ['Double-click', 'Editable plans. On empty canvas adds a step there; on a step edits its title.'],
-  ]],
-  ['Step panel', [
-    ['Close', 'Closes the panel and clears the selection.'],
-    ['Saving, Saved', 'Whether your last change reached the plan.'],
-    ['What, Status, Owner, How, Done when, Note', 'The step fields. Changes save when you stop typing or leave the field. Disabled on read-only plans.'],
-    ['Run sub-steps in parallel', 'Steps that have sub-steps only.'],
-    ['Delete step', 'Editable plans. Removes the step.'],
-  ]],
-  ['Chain', [
-    ['Chain list', 'Shown when the folder has more than one chain. Picks which one to draw.'],
-    ['Chain header', 'Title, status, branch, progress, and the todo that is running or next.'],
-    ['Dot with a number', 'On a todo box. How many sessions work on it.'],
-    ['Todo panel', 'Needs links jump to that todo; Sessions links open that session on this chain. With no todo selected it shows the goal, decisions, log and backlog.'],
-  ]],
+// Mouse gestures as [what, how]: they are not keys, so keys.mjs does not list them.
+const HELP_MOUSE = [
+  ['Pan', 'Drag canvas'],
+  ['Zoom', 'Wheel / Pinch'],
+  ['Select', 'Click'],
+  ['Add to selection', 'Shift + Click'],
+  ['Box select', 'Shift + Drag'],
+  ['Move step', 'Drag step'],
+  ['Add step / edit', 'Double-click'],
 ]
 
-const controlRows = rows =>
-  rows.map(([name, text]) => {
-    const row = el('div', 'help-row control')
-    row.append(el('span', 'help-label', name), el('span', 'help-text', text))
+// The sheet's columns, balanced by row count.
+const HELP_COLUMNS = [['General', 'Canvas'], ['Mouse', 'Sessions'], ['Plan editing']]
+
+const mouseRows = () =>
+  HELP_MOUSE.map(([label, gesture]) => {
+    const row = el('div', 'help-row')
+    row.append(el('span', 'help-label', label), el('span', 'help-text', gesture))
 
     return row
   })
@@ -1766,13 +1765,15 @@ const buildHelp = () => {
   const dialog = el('dialog', 'help')
   dialog.setAttribute('aria-label', 'Help')
   const box = el('div', 'help-box')
-  const shortcuts = el('section', 'help-section')
   const top = el('div', 'help-top')
   top.append(el('h2', 'help-heading', 'Keyboard shortcuts'), iconButton(ICONS.remove, 'Close', 'icon-btn', closeHelp))
-  shortcuts.append(top, ...keys.GROUPS.map(group => helpGroup(group, shortcutRows(group))))
-  const controls = el('section', 'help-section')
-  controls.append(el('h2', 'help-heading', 'Buttons and options'), ...HELP_CONTROLS.map(([title, rows]) => helpGroup(title, controlRows(rows))))
-  box.append(shortcuts, controls)
+  const grid = el('div', 'help-grid')
+  for (const names of HELP_COLUMNS) {
+    const column = el('div', 'help-col')
+    column.append(...names.map(name => helpGroup(name, name === 'Mouse' ? mouseRows() : shortcutRows(name))))
+    grid.append(column)
+  }
+  box.append(top, grid)
   dialog.append(box)
   // A click on the backdrop lands on the dialog element itself, not on the box inside it.
   dialog.addEventListener('click', event => {
@@ -1979,7 +1980,6 @@ let chainLayoutNow = null
 let chainFocusBox = null
 let chainViewKey = ''
 let chainViewportEl = null
-let chainPatternEl = null
 let chainZoom = null
 let chainHeadKey = ''
 let chainInspectorKey = ''
@@ -2187,7 +2187,7 @@ const drawTodo = (box, todo, chain, done) => {
   }
   if (dotted) {
     // Coloured like the first session's stripe in the list, so the dot names who is on it.
-    group.append(svg('circle', { class: 'chain-dot', cx: box.x + box.w - 12, cy: box.y + box.h - 12, r: 8, fill: sessionColor(sessionsOnTodo(chain, todo.id)[0]) }))
+    group.append(svg('circle', { class: 'chain-dot', cx: box.x + box.w - 12, cy: box.y + box.h - 12, r: 8, fill: colorOf(sessionsOnTodo(chain, todo.id)[0]) }))
     group.append(svg('text', { class: 'chain-dot-text', x: box.x + box.w - 12, y: box.y + box.h - 8.5, 'text-anchor': 'middle' }, String(sessionsOnTodo(chain, todo.id).length)))
   }
 
@@ -2195,8 +2195,9 @@ const drawTodo = (box, todo, chain, done) => {
 }
 
 const applyChainView = view => {
-  chainViewportEl?.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`)
-  chainPatternEl?.setAttribute('patternTransform', `translate(${view.x} ${view.y}) scale(${view.k})`)
+  const next = chainLayoutNow === null ? view : clampView(view, chainLayoutNow, canvasArea())
+  if (chainLayoutNow !== null) chainViews.set(chainViewKey, next)
+  chainViewportEl?.setAttribute('transform', `translate(${next.x} ${next.y}) scale(${next.k})`)
 }
 
 const fitChain = (layout, key, floor = FIT_MIN, focus = null) => {
@@ -2312,7 +2313,6 @@ const drawChain = (view, chain, key) => {
   chainRedrawPending = false
   chartEl.replaceChildren()
   chainViewportEl = null
-  chainPatternEl = null
   chainZoom = null
   chainLayoutNow = null
   chainViewKey = `${view.sessionId}|${chain.slug}`
@@ -2339,13 +2339,13 @@ const drawChain = (view, chain, key) => {
   const defs = svg('defs')
   const marker = svg('marker', { id: 'chain-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto' })
   marker.append(svg('path', { class: 'arrow', d: 'M0 0 L10 5 L0 10 z' }))
-  chainPatternEl = svg('pattern', { id: 'chain-dots', width: 16, height: 16, patternUnits: 'userSpaceOnUse' })
-  chainPatternEl.append(svg('circle', { class: 'dot', cx: 1, cy: 1, r: 1 }))
-  defs.append(marker, chainPatternEl)
+  const pattern = svg('pattern', { id: 'chain-dots', width: 16, height: 16, patternUnits: 'userSpaceOnUse' })
+  pattern.append(svg('circle', { class: 'dot', cx: 1, cy: 1, r: 1 }))
+  defs.append(marker, pattern)
   chainViewportEl = svg('g')
   const frame = svg('g', { class: 'frame' })
   const label = svg('text', { class: 'frame-label', x: FRAME_INSET + 4, y: FRAME_INSET - 6 }, chain.slug)
-  frame.append(svg('rect', { class: 'frame-box', x: FRAME_INSET, y: FRAME_INSET, width: layout.width - FRAME_INSET * 2, height: layout.height - FRAME_INSET * 2, rx: 14 }), label)
+  frame.append(frameRect(layout, 'chain-dots'), svg('rect', { class: 'frame-box', x: FRAME_INSET, y: FRAME_INSET, width: layout.width - FRAME_INSET * 2, height: layout.height - FRAME_INSET * 2, rx: 14 }), label)
   chainViewportEl.append(frame)
   for (const edge of layout.edges) {
     const d = edge.points.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x} ${y}`).join(' ')
@@ -2355,7 +2355,7 @@ const drawChain = (view, chain, key) => {
     const todo = byId.get(box.id)
     if (todo) chainViewportEl.append(drawTodo(box, todo, chain, doneIds))
   }
-  node.append(svg('rect', { class: 'grid', width: '100%', height: '100%', fill: 'url(#chain-dots)' }), defs, chainViewportEl)
+  node.append(defs, chainViewportEl)
   chartEl.append(node)
   if (!chainViews.has(chainViewKey)) fitChain(layout, chainViewKey, FIT_MIN, chainFocusBox)
   else applyChainView(chainViews.get(chainViewKey))
@@ -2467,7 +2467,6 @@ const enterChain = () => {
   chart = null
   svgEl = null
   viewportEl = null
-  patternEl = null
   zoomByCurrent = null
   currentFit = null
   selBarEl = null
@@ -2489,7 +2488,6 @@ const leaveChain = () => {
   chainDrawnKey = null
   chainLayoutNow = null
   chainViewportEl = null
-  chainPatternEl = null
   chainZoom = null
   chainInspectorKey = ''
   // Plan mode redraws its chart and inspector from scratch.
@@ -2615,7 +2613,7 @@ const renderListRows = () => {
     item.dataset.focusKey = `item:${session.sessionId}`
     if (selected) item.setAttribute('aria-current', 'true')
     item.style.setProperty('--accent', session.accent)
-    item.style.setProperty('--session', sessionColor(session.sessionId))
+    item.style.setProperty('--session', colorOf(session.sessionId))
     item.addEventListener('click', () => {
       location.hash = encodeURIComponent(session.sessionId)
     })
@@ -2859,6 +2857,12 @@ const showLocked = () => {
 }
 
 window.addEventListener('hashchange', render)
+// The colours are baked into the list, the header and the chain dots: draw them again on a scheme change.
+darkScheme.addEventListener('change', () => {
+  drawnJson = null
+  chainDrawnKey = null
+  render()
+})
 // The canvas changes size when the inspector opens or closes (or the window resizes): refit unless the
 // person has panned or zoomed since the last fit.
 let lastChartSize = ''
@@ -2875,12 +2879,20 @@ new ResizeObserver(() => {
   lastInspectorOpen = inspectorOpen
   if (inspectorToggled) return
   if (chainShown) {
-    if (chainLayoutNow !== null && !chainTouched.has(chainViewKey)) fitChain(chainLayoutNow, chainViewKey, FIT_MIN, chainFocusBox)
+    if (chainLayoutNow === null) return
+    if (!chainTouched.has(chainViewKey)) fitChain(chainLayoutNow, chainViewKey, FIT_MIN, chainFocusBox)
+    else applyChainView(chainViews.get(chainViewKey))
 
     return
   }
-  if (chart === null || dragging || touched.has(chart.view.sessionId)) return
-  fitView(chart.layout, chart.view.sessionId)
+  if (chart === null || dragging) return
+  const id = chart.view.sessionId
+  // A view the person moved is kept, only pulled back inside the new canvas; not while a title is being
+  // typed, since applyView closes the editor (a touch keyboard resizes the canvas as it opens).
+  if (touched.has(id)) {
+    if (editing === null) applyView(views.get(id))
+  }
+  else fitView(chart.layout, id)
 }).observe(chartEl)
 setInterval(renderList, TICK_MS)
 // Answers and timeouts for edits in flight arrive by time as well as by update.

@@ -69,6 +69,7 @@ export const VERSION = readVersion()
 // page itself and is answered separately because it needs the login cookie.
 export const STATIC_FILES = {
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/bounds.mjs': { file: 'bounds.mjs', type: 'text/javascript; charset=utf-8' },
   '/chain-layout.mjs': { file: 'chain-layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/keys.mjs': { file: 'keys.mjs', type: 'text/javascript; charset=utf-8' },
   '/locked.css': { file: 'locked.css', type: 'text/css; charset=utf-8' },

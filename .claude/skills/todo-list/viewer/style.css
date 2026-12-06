@@ -1708,6 +1708,13 @@ select {
   pointer-events: none;
 }
 
+/* The dark palette is light enough to want dark text. */
+@media (prefers-color-scheme: dark) {
+  .chain-dot-text {
+    fill: #0e0e10;
+  }
+}
+
 .chain-insp-title {
   font-size: 14px;
   font-weight: 600;
@@ -1762,8 +1769,8 @@ select {
 }
 
 dialog.help {
-  width: min(720px, calc(100vw - 32px));
-  max-width: 720px;
+  width: min(980px, calc(100vw - 64px));
+  max-width: none;
   max-height: calc(100vh - 48px);
   padding: 0;
   border: 1px solid var(--line);
@@ -1780,14 +1787,8 @@ dialog.help::backdrop {
 
 .help-box {
   max-height: calc(100vh - 48px);
-  padding: 16px 20px 24px;
+  padding: 14px 24px 20px;
   overflow-y: auto;
-}
-
-.help-section + .help-section {
-  margin-top: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--line);
 }
 
 .help-top {
@@ -1803,40 +1804,48 @@ dialog.help::backdrop {
   font-weight: 600;
 }
 
+.help-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 40px;
+  margin-top: 4px;
+}
+
 .help-group {
-  margin-top: 16px;
+  margin-top: 14px;
 }
 
 .help-group-title {
   margin: 0 0 4px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--muted);
 }
 
 .help-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 16px;
-  padding: 5px 0;
+  align-items: center;
+  gap: 12px;
+  min-height: 26px;
+  padding: 1px 0;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
 }
 
-.help-row.control {
-  grid-template-columns: minmax(120px, 220px) minmax(0, 1fr);
+.help-row:last-child {
+  border-bottom: 0;
 }
 
 .help-label {
   min-width: 0;
 }
 
-.help-row.control .help-label {
-  font-weight: 500;
-}
-
 .help-text {
+  font-size: 12px;
+  text-align: right;
   color: var(--muted);
 }
 
@@ -1873,9 +1882,14 @@ dialog.help::backdrop {
   color: var(--text);
 }
 
+@media (max-width: 960px) {
+  .help-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 560px) {
-  .help-row.control {
+  .help-grid {
     grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
   }
 }
