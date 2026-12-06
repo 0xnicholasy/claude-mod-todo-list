@@ -1,6 +1,6 @@
 {
   "name": "todo-list",
-  "version": "0.5.2",
+  "version": "1.0.0",
   "description": "Plan trees written by Claude through a plan tool, shown as a live flowchart in a local web viewer that doubles as a workflow builder (edit, assign owners, approve before Claude starts), a terminal pane and a status line.",
   "author": {
     "name": "0xnicholasy",
