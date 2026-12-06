@@ -452,7 +452,13 @@ test('a headless session is not gated by approval even when the settings sync th
   expect((await $.tool.call(EDIT)).result).toBe('edited')
 })
 
-test('an inbox file over the size cap is not read, and is logged once', async ($, on) => {
+test('the inbox cap is above the largest file the viewer server writes', () => {
+  // viewer/server.mjs: appends stop at MAX_INBOX_BYTES (1 MiB); one stored line is a MAX_BODY_BYTES (64 KiB)
+  // body plus its seq, at and newline wrapper.
+  expect(MAX_INBOX_FILE_BYTES > 1024 * 1024 + 64 * 1024 + 1024).toBe(true)
+})
+
+test('an inbox file over the size cap is not read, and is logged once per episode', async ($, on) => {
   const w = world(on)
   let size = MAX_INBOX_FILE_BYTES + 1
   on('fs.stat', async (_$, e) => {
@@ -469,4 +475,7 @@ test('an inbox file over the size cap is not read, and is logged once', async ($
   size = MAX_INBOX_FILE_BYTES
   await w.clock.advance(1000)
   expect(await show($)).toContain('Big')
+  size = MAX_INBOX_FILE_BYTES + 1
+  await w.clock.advance(3000)
+  expect(w.logs.filter(line => line.includes('inbox file is')).length).toBe(2)
 })

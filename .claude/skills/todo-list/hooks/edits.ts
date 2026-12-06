@@ -21,9 +21,11 @@ export const MAX_ACK_RESULTS = 20
 // A batch older than this is not applied: the person has long since stopped looking at it.
 export const MAX_BATCH_AGE_MS = 24 * 60 * 60 * 1000
 
-// The biggest inbox file the mod reads. The viewer server stops appending at MAX_INBOX_BYTES (1 MiB) and
-// a line may be up to MAX_BODY_BYTES (64 KiB) past it, so this is the sum (viewer/server.mjs; keep them equal).
-export const MAX_INBOX_FILE_BYTES = 1024 * 1024 + 64 * 1024
+// The biggest inbox file the mod reads. The viewer server stops appending once the file reaches
+// MAX_INBOX_BYTES (1 MiB), so its largest file is just under 1 MiB plus one stored line: a body of up to
+// MAX_BODY_BYTES (64 KiB) wrapped with seq, at and a newline (viewer/server.mjs). The cap is twice the 1 MiB
+// so that file is always read; only a file some other writer grew is skipped. Keep it above that sum.
+export const MAX_INBOX_FILE_BYTES = 2 * 1024 * 1024
 export const REPLACED_TEXT = 'The plan was replaced since you looked; review it again.'
 const MAX_SUMMARY_CHARS = 1500
 

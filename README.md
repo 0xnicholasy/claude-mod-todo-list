@@ -275,7 +275,7 @@ npm run check
 
 - Third-party MCP tools are not gated, because the API gives no read-only flag before a call runs.
 - All of Bash is gated, including read-only commands such as `ls`.
-- An inbox file over 1 MiB plus one request body (64 KiB) is not read; the viewer stops writing at 1 MiB, so a bigger file is not its own. The skip is logged once to the debug log.
+- An inbox file over 2 MiB is not read. The viewer stops writing at 1 MiB, so its own file stays well under that and a bigger one is not its own. The skip is logged once each time the file grows past the cap.
 - Notification types other than `permission_prompt` are not mapped to an activity.
 - A subagent's permission prompt shows as the main session waiting for permission.
 - Dialogs cover the pane.

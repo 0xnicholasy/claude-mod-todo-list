@@ -966,6 +966,7 @@ async function drainInbox($: EngineInterface): Promise<void> {
 
     return
   }
+  if ((await read($, inbox)).oversizeLogged) await update($, inbox, cur => ({ ...cur, oversizeLogged: false }))
   const batches = pickNew(parseInbox(String(await $.fs.read(path))), (await read($, inbox)).lastAppliedSeq)
   for (const batch of batches) await applyInboxBatch($, snap.dir, snap.sessionId, batch)
 }
