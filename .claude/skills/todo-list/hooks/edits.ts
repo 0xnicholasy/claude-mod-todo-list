@@ -20,6 +20,12 @@ export const MAX_OPS = 50
 export const MAX_ACK_RESULTS = 20
 // A batch older than this is not applied: the person has long since stopped looking at it.
 export const MAX_BATCH_AGE_MS = 24 * 60 * 60 * 1000
+
+// The biggest inbox file the mod reads. The viewer server stops appending once the file reaches
+// MAX_INBOX_BYTES (1 MiB), so its largest file is just under 1 MiB plus one stored line: a body of up to
+// MAX_BODY_BYTES (64 KiB) wrapped with seq, at and a newline (viewer/server.mjs). The cap is twice the 1 MiB
+// so that file is always read; only a file some other writer grew is skipped. Keep it above that sum.
+export const MAX_INBOX_FILE_BYTES = 2 * 1024 * 1024
 export const REPLACED_TEXT = 'The plan was replaced since you looked; review it again.'
 const MAX_SUMMARY_CHARS = 1500
 
@@ -289,7 +295,8 @@ const patchChanges = (plan: Plan, id: string, patch: UserPatch): string[] => {
 export const applyBatch = (plan: Plan, batch: InboxBatch, now: number): BatchOutcome => {
   if (!Array.isArray(batch.ops) || batch.ops.length === 0) return { ok: false, error: 'the batch has no ops' }
   if (batch.ops.length > MAX_OPS) return { ok: false, error: `the batch has more than ${MAX_OPS} ops` }
-  if (batch.at >= 0 && now - batch.at > MAX_BATCH_AGE_MS) return { ok: false, error: 'Edit too old' }
+  // A negative or non-finite `at` is no valid time: it is answered like an old batch, never let past the age check.
+  if (!Number.isFinite(batch.at) || batch.at < 0 || now - batch.at > MAX_BATCH_AGE_MS) return { ok: false, error: 'Edit too old' }
   let work = plan
   const changes: string[] = []
   const messages: string[] = []

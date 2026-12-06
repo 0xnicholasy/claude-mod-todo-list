@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { footerModel, portOf } from './viewer-link'
+import { FOOTER_ROWS, footerModel, footerRowsFor, portOf } from './viewer-link'
 
 const CODE = 'abcdefghij0123456789_-ABCDEF'
 const ON = { webViewer: true, agentView: false, port: 47390, width: 80, bodyRows: 20, focused: true }
@@ -65,4 +65,13 @@ test('footerModel parts always fit the width in both modes', () => {
       if (m !== null) expect(drawn(m, focused)).toBeLessThanOrEqual(width)
     }
   }
+})
+
+test('footerRowsFor asks for the footer row only when the footer will be drawn', () => {
+  expect(footerRowsFor(ON)).toBe(FOOTER_ROWS)
+  expect(footerRowsFor({ ...ON, port: null, bodyRows: 0 })).toBe(FOOTER_ROWS)
+  expect(footerRowsFor({ ...ON, webViewer: false })).toBe(0)
+  expect(footerRowsFor({ ...ON, agentView: true })).toBe(0)
+  expect(footerRowsFor({ ...ON, width: 10 })).toBe(0)
+  expect(footerRowsFor({ ...ON, bodyRows: 2 })).toBe(0)
 })

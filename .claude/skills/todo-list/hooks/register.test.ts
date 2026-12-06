@@ -805,7 +805,7 @@ test('Notification is logged by type only, and the call result is unchanged', as
 // `claude plugin test` registration does not run, so each test first sends a prompt.compose that
 // lists the plan tool, which stores the name and marks it offered. Edit and Bash are stubbed
 // beneath the mod, and toasts are recorded.
-type Corrupt = { task: boolean; toast: boolean; plan?: boolean; hold?: number; land?: { armed: boolean; reads: number } }
+type Corrupt = { task: boolean; toast: boolean; plan?: boolean; hold?: number; land?: { armed: boolean; reads: number }; stalePlanReads?: number }
 const gateSetup = async (
   $: Engine,
   on: On,
@@ -831,6 +831,16 @@ const gateSetup = async (
       for (let tick = 0; tick < 200; tick++) await Promise.resolve()
     }
     if (corrupt.plan && e.key === 'plan') return { value: { value: null, version: 1 } }
+    // The next reads of the plan atom answer with the plan as it was before its approval draft landed.
+    if (corrupt.stalePlanReads !== undefined && corrupt.stalePlanReads > 0 && e.key === 'plan') {
+      corrupt.stalePlanReads -= 1
+      const res = await next(e)
+
+      const stored = res.value?.value
+      if (res.value === undefined || typeof stored !== 'object' || stored === null) return res
+
+      return { value: { ...res.value, value: { ...stored, approval: undefined } } }
+    }
     // The second read of the task atom while armed is the update's own: the plan has landed since the snapshot.
     if (corrupt.land?.armed && e.key === 'task') {
       corrupt.land.reads += 1
@@ -1042,6 +1052,18 @@ test('gate: a plan landing between the snapshot and the update allows the call, 
   // The raced call counted no deny, and the plan stays in force for the next call.
   expect((await $.tool.call(EDIT)).result).toBe('edited')
   expect(toasts).toEqual([])
+})
+
+test('gate: a draft that lands after the gate first read the plan still holds the call', async ($, on) => {
+  const corrupt: Corrupt = { task: false, toast: false }
+  await gateSetup($, on, corrupt)
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call(SET)
+  // The gate's first read of the plan sees it before the draft; the read after the decision sees the draft.
+  corrupt.stalePlanReads = 1
+  const out = await $.tool.call(EDIT)
+  expect(out.result).toBeUndefined()
+  expect(String(out.deny)).toContain('waiting for the user')
 })
 
 // A mirror whose first compare-and-set misses (T02). `update` retries a write that missed its
@@ -1652,7 +1674,26 @@ test('Open in the pane footer says so when the browser did not open, without the
   const rec = recordPress(on)
   const ui = await mountPane($)
   await ui.press({ key: 'viewer-open' })
-  expect(rec.toasts).toEqual(['The viewer is running, but the browser did not open. Press c to copy a login link.'])
+  expect(rec.toasts).toEqual(['The viewer is running, but the browser did not open. Run /todo web for the login link.'])
+})
+
+test('the pane footer address follows the port of the latest start and clears when a start fails', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:47390/ })).toBeDefined()
+  // Another session restarted the viewer on another port: the next start answers with it.
+  runResult = ran(0, `{"url":"${TOKEN_URL.replace('47390', '47391')}"}\n`)
+  await ui.press({ key: 'viewer-open' })
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:47391/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:47390/ })).toBeUndefined()
+  runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
+  await ui.press({ key: 'viewer-open' })
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:/ })).toBeUndefined()
+  expect(await ui.find({ key: 'viewer-copy' })).toBeUndefined()
 })
 
 test('Open in the pane footer toasts why the viewer did not start', async ($, on) => {
