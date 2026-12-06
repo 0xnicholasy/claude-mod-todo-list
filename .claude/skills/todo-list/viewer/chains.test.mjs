@@ -338,6 +338,69 @@ test('a timed-out cat-file is tried again on the next read, not cached as missin
   assert.equal(calls, 2)
 })
 
+// A stubbed git for a repo of many feat/* refs: for-each-ref lists them, cat-file answers by key.
+const manyRefsRun = (names, onCat) => {
+  const stats = { spawns: 0 }
+  const run = async (_file, args) => {
+    const rest = args.slice(args.indexOf('-C') + 2)
+    if (rest[0] === 'for-each-ref') {
+      return names.map((name, i) => `refs/remotes/origin/feat/${name}\t${(i + 1).toString(16).padStart(40, '0')}\t${1700000000 + i}`).join('\n')
+    }
+    stats.spawns += 1
+
+    return onCat(rest[2])
+  }
+
+  return { run, stats }
+}
+const miss = (code = 128) => Object.assign(new Error('missing'), { code })
+const planOf = name => `# p\nultraplan: ${name} | branch: feat/${name}\nStatus: ACTIVE\n## Todos\n### T1 a\n- status: todo\n- needs: none\n`
+
+test('with 150 feature refs the newest plan is found and cached misses stop costing spawns', async () => {
+  clearChainCaches()
+  const root = makeRepo()
+  const names = Array.from({ length: 150 }, (_, i) => `s${String(i + 1).padStart(3, '0')}`)
+  // The last name is also the newest ref, and it holds the only plan.
+  const { run, stats } = manyRefsRun(names, key => {
+    if (key.endsWith(':docs/s150/TODO.md')) return planOf('s150')
+    throw miss()
+  })
+  const spawnsPerCall = []
+  for (let i = 0; i < 12; i += 1) {
+    stats.spawns = 0
+    const result = await readChains({ cwd: root, run })
+    assert.ok(result.chains.some(chain => chain.slug === 's150'), `call ${i + 1} found s150`)
+    spawnsPerCall.push(stats.spawns)
+    // Each call may only re-read misses that fell out of a cache; with the miss cache none do.
+    clearChainCaches.refs?.()
+  }
+  assert.equal(spawnsPerCall.at(-1), 0)
+})
+
+test('a spawn error without an exit status is tried again, an exit status is not', async () => {
+  clearChainCaches()
+  const root = makeRepo()
+  const retried = manyRefsRun(['aaa'], () => { throw miss('EAGAIN') })
+  await readChains({ cwd: root, run: retried.run })
+  await readChains({ cwd: root, run: retried.run })
+  assert.equal(retried.stats.spawns, 2)
+
+  clearChainCaches()
+  const kept = manyRefsRun(['aaa'], () => { throw miss(128) })
+  await readChains({ cwd: root, run: kept.run })
+  await readChains({ cwd: root, run: kept.run })
+  assert.equal(kept.stats.spawns, 1)
+})
+
+test('an oversized blob (maxBuffer) is not read again on the next poll', async () => {
+  clearChainCaches()
+  const root = makeRepo()
+  const big = manyRefsRun(['aaa'], () => { throw miss('ERR_CHILD_PROCESS_STDIO_MAXBUFFER') })
+  await readChains({ cwd: root, run: big.run })
+  await readChains({ cwd: root, run: big.run })
+  assert.equal(big.stats.spawns, 1)
+})
+
 test('a partial clone cannot make the viewer run a repo-configured command through lazy fetch', async () => {
   clearChainCaches()
   const root = temp('chains-lazy-')

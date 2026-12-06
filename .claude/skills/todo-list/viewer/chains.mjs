@@ -20,6 +20,7 @@ const GIT_TIMEOUT_MS = 2000
 const GIT_MAX_BUFFER = 1024 * 1024
 const REFS_TTL_MS = 5000
 const MAX_BLOB_CACHE = 100
+const MAX_MISS_CACHE = 5000
 const MAX_REFS_CACHE = 20
 
 const clip = (value, max) => String(value ?? '').replaceAll('\0', '').slice(0, max)
@@ -285,10 +286,13 @@ const defaultRun = (file, args) =>
 
 // Caps keep the long-lived viewer process from growing with every commit it sees.
 const blobCache = new Map()
+// Blobs with no plan at that path, kept apart so a crowd of misses cannot evict found chains or one another.
+const missCache = new Map()
 const refsCache = new Map()
 // Tests reset the caches to see a ref change at once; the server lives with the 5 s refs TTL.
 export const clearChainCaches = () => {
   blobCache.clear()
+  missCache.clear()
   refsCache.clear()
 }
 const remember = (map, key, value, cap) => {
@@ -373,19 +377,23 @@ const gitChains = async (info, skip, run, maxBytes) => {
     bySlug.set(ref.slug, list)
   }
   // Remote first. Slugs that extend another slug are likely per-todo branches, so they go last and
-  // cannot starve real features of the cat-file budget.
-  const slugs = [...bySlug.keys()].sort()
+  // cannot starve real features of the cat-file budget. Within each group the newest ref comes first, so
+  // a recent feature is read before the budget runs out on old ones.
+  const slugs = [...bySlug.keys()]
   const isChild = slug => slugs.some(other => other !== slug && slug.startsWith(`${other}-`))
-  slugs.sort((a, b) => Number(isChild(a)) - Number(isChild(b)) || (a < b ? -1 : 1))
+  const newest = new Map(slugs.map(slug => [slug, Math.max(...bySlug.get(slug).map(ref => ref.time))]))
+  slugs.sort((a, b) => Number(isChild(a)) - Number(isChild(b)) || newest.get(b) - newest.get(a) || (a < b ? -1 : 1))
   let spawns = 0
   const found = []
   for (const slug of slugs) {
     const candidates = bySlug.get(slug).sort((a, b) => Number(b.remote) - Number(a.remote))
     for (const ref of candidates) {
       const key = `${ref.oid}:docs/${slug}/TODO.md`
-      // The cache holds the parsed chain (null: no plan at that path), never the raw text: the key names
-      // an immutable blob, so the parse is done once, and the cache stays small.
-      let chain = blobCache.get(key)
+      // The caches hold the parsed chain (blobCache) or a miss (missCache: no plan at that path), never the
+      // raw text: the key names an immutable blob, so the parse is done once, and the caches stay small.
+      let chain = missCache.has(key) ? null : blobCache.get(key)
+      // A hit renews its place, so a live chain is not the oldest entry when the cache fills.
+      if (chain) remember(blobCache, key, chain, MAX_BLOB_CACHE)
       if (chain === undefined) {
         if (spawns >= MAX_CAT_FILE) break
         spawns += 1
@@ -394,11 +402,16 @@ const gitChains = async (info, skip, run, maxBytes) => {
         try {
           text = await run('git', ['-C', info.root, 'cat-file', 'blob', key])
         } catch (error) {
-          // A missing path is a lasting answer; a timeout or a killed git is not, so it is tried again.
-          lasting = !(error?.killed || error?.signal)
+          // Lasting answers: git exited with a status (a missing path is 128) or the blob is over the buffer
+          // (it would be re-read every poll). A timeout, a killed git or a spawn error (EMFILE, EAGAIN) is
+          // tried again.
+          lasting = typeof error?.code === 'number' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
         }
         chain = text === null || text.length > maxBytes ? null : parseUltraplan(text)
-        if (lasting) remember(blobCache, key, chain, MAX_BLOB_CACHE)
+        if (lasting) {
+          if (chain === null) remember(missCache, key, true, MAX_MISS_CACHE)
+          else remember(blobCache, key, chain, MAX_BLOB_CACHE)
+        }
       }
       if (chain === null) continue
       found.push({ ...chain, slug, source: { kind: 'git', label: ref.label }, updatedAt: ref.time })
