@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { readChains } from './chains.mjs'
 
 export const APP_NAME = 'todo-list-viewer'
 export const DEFAULT_PORT = 47390
@@ -31,7 +32,7 @@ export const MAX_CLIENTS = 20
 export const DEFAULT_ACCENT = '#d97757'
 // Bumped when the viewer's wire contract changes. Health reports it, and `ensure` replaces a running
 // server that reports another one, so an old read-only server never keeps serving the builder page.
-export const PROTOCOL = 4
+export const PROTOCOL = 5
 export const MAX_BODY_BYTES = 64 * 1024
 export const MAX_OPS = 50
 export const MAX_DETAIL = 2000
@@ -65,6 +66,8 @@ export const VERSION = readVersion()
 // page itself and is answered separately because it needs the login cookie.
 export const STATIC_FILES = {
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/chain-layout.mjs': { file: 'chain-layout.mjs', type: 'text/javascript; charset=utf-8' },
+  '/keys.mjs': { file: 'keys.mjs', type: 'text/javascript; charset=utf-8' },
   '/locked.css': { file: 'locked.css', type: 'text/css; charset=utf-8' },
   '/layout.mjs': { file: 'layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/ops.mjs': { file: 'ops.mjs', type: 'text/javascript; charset=utf-8' },
@@ -718,6 +721,26 @@ export const startServer = ({
         if (!authed(req)) return send(res, 401, 'text/plain; charset=utf-8', 'Unauthorized', head)
 
         return send(res, 200, 'application/json', JSON.stringify({ token: csrf }), head)
+      }
+      const chainsRoute = /^\/api\/chains\/([^/]+)$/.exec(pathname)
+      if (chainsRoute !== null) {
+        if (!authed(req)) return send(res, 401, 'text/plain; charset=utf-8', 'Unauthorized', head)
+        let id = ''
+        try {
+          id = decodeURIComponent(chainsRoute[1])
+        } catch {
+          id = ''
+        }
+        const json = (status, body) => send(res, status, 'application/json', JSON.stringify(body), head)
+        if (!SESSION_ID.test(id)) return json(400, { error: 'Bad session id' })
+        const shown = store.read(now())
+        const session = shown.find(item => item.sessionId === id)
+        if (session === undefined) return json(404, { error: 'Unknown session' })
+
+        return readChains({ cwd: session.cwd, sessions: shown, sessionId: id, maxBytes: MAX_FILE_BYTES }).then(
+          result => json(200, result),
+          () => json(500, { error: 'Could not read chains' }),
+        )
       }
       if (pathname === '/api/sessions' || pathname === '/events') {
         if (!authed(req)) return send(res, 401, 'text/plain; charset=utf-8', 'Unauthorized', head)

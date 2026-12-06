@@ -248,6 +248,23 @@ export const layoutPlan = (rawNodes, measure) => {
   return { width: widest + MARGIN * 2, height: cursor - GAP_Y + MARGIN, boxes, edges, bars, gaps, kids: order }
 }
 
+// What one wheel event does on a canvas. A pinch (the browser sets ctrlKey) or a vertical wheel zooms;
+// a sideways turn pans left or right: a horizontal wheel or trackpad swipe, or Shift with a plain wheel
+// (macOS turns that into deltaX already, other systems keep it in deltaY). A pan in line or page units
+// (Firefox with a mouse) is scaled to pixels; zoom keeps the raw delta, as before.
+// { kind: 'zoom', factor }, { kind: 'pan', dx } or { kind: 'none' } for an empty event.
+const WHEEL_LINE_PX = 16
+const WHEEL_PAGE_PX = 400
+export const wheelAction = ({ deltaX, deltaY, deltaMode, shiftKey, ctrlKey }) => {
+  if (deltaX === 0 && deltaY === 0) return { kind: 'none' }
+  if (ctrlKey) return { kind: 'zoom', factor: Math.exp(-deltaY * 0.01) }
+  const scale = deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? WHEEL_PAGE_PX : 1
+  if (shiftKey && deltaX === 0) return { kind: 'pan', dx: -deltaY * scale }
+  if (shiftKey || Math.abs(deltaX) > Math.abs(deltaY)) return { kind: 'pan', dx: -deltaX * scale }
+
+  return { kind: 'zoom', factor: Math.exp(-deltaY * 0.0015) }
+}
+
 export const DROP_REACH = 44
 
 const segmentDistance = (gap, px, py) => {
