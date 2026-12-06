@@ -77,12 +77,17 @@ export const parseInbox = (text: string): InboxBatch[] => {
   return out
 }
 
-// The batches with seq above `lastApplied`, once each, oldest first.
+// How far past the last applied batch a seq may be. The viewer numbers batches one by one, so a bigger
+// jump is a forged line; applying it would raise `lastApplied` past every later real batch. The viewer
+// server uses the same bound (MAX_SEQ_JUMP in viewer/server.mjs; keep the two equal).
+export const MAX_SEQ_JUMP = 1000
+
+// The batches with seq above `lastApplied` and within MAX_SEQ_JUMP of it, once each, oldest first.
 export const pickNew = (batches: readonly InboxBatch[], lastApplied: number): InboxBatch[] => {
   const seen = new Set<number>()
   const out: InboxBatch[] = []
   for (const b of [...batches].sort((x, y) => x.seq - y.seq)) {
-    if (b.seq <= lastApplied || seen.has(b.seq)) continue
+    if (b.seq <= lastApplied || b.seq > lastApplied + MAX_SEQ_JUMP || seen.has(b.seq)) continue
     seen.add(b.seq)
     out.push(b)
   }

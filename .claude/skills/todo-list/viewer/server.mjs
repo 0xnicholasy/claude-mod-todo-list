@@ -297,10 +297,18 @@ export const compactAllInboxes = dir => {
   }
 }
 
+// The mod applies a batch only when its seq is at most this far past the last one it applied
+// (MAX_SEQ_JUMP in hooks/edits.ts; keep the two equal).
+const MAX_SEQ_JUMP = 1000
+
 // The next seq for a session: one past the highest seen in the inbox, the ack and this process's count.
+// A seq too far past the ack is ignored, so one forged huge seq in the inbox cannot push every later
+// edit out of the range the mod applies.
 const nextSeq = (dir, id, counters, lines) => {
-  let last = Math.max(counters.get(id) ?? 0, readAck(dir, id).seq)
-  for (const line of lines) last = Math.max(last, seqOfLine(line))
+  const acked = readAck(dir, id).seq
+  const within = seq => (seq <= acked + MAX_SEQ_JUMP ? seq : 0)
+  let last = Math.max(acked, within(counters.get(id) ?? 0))
+  for (const line of lines) last = Math.max(last, within(seqOfLine(line)))
   counters.set(id, last + 1)
 
   return last + 1

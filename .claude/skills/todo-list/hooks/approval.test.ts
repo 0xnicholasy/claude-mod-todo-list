@@ -124,6 +124,26 @@ test('H8: adding a sub-step under a step with work keeps the approval (the split
   expect(commit(signed.plan, next, 'claude', 3).approval.state).toBe('approved')
 })
 
+test('H8: rewriting a step own work while adding a sub-step under it voids the approval', () => {
+  const plan = commit(emptyPlan(), ok(setPlan(emptyPlan(), 'P', [{ title: 'One', detail: 'safe how', owner: 'user' }], 1)), 'claude', 1)
+  const signed = approvePlan(plan, plan.rev, 2)
+  if ('error' in signed) throw new Error(signed.error)
+  const base = signed.plan
+  const one = base.nodes.find(n => n.id === '1')
+  if (one === undefined) throw new Error('no step 1')
+  const sub = { id: '1.1', parentId: '1', title: 'Sub', status: 'pending' as const, source: 'plan' as const, order: 0, updatedAt: 3 }
+  // The group keeps work, but different work.
+  const rewritten = { ...base, nodes: [{ ...one, detail: 'DIFFERENT how', owner: 'claude' as const }, sub] }
+  expect(commit(base, rewritten, 'claude', 3).approval.state).toBe('draft')
+  // The work is cleared from the group but the new first sub-step carries other work.
+  const { detail: _d, owner: _o, ...bare } = one
+  const moved = { ...base, nodes: [bare, { ...sub, title: 'One', detail: 'DIFFERENT how', owner: 'user' as const }] }
+  expect(commit(base, moved, 'claude', 3).approval.state).toBe('draft')
+  // A real split moves the same work into a new first sub-step with the same title.
+  const split = { ...base, nodes: [bare, { ...sub, title: 'One', detail: 'safe how', owner: 'user' as const }] }
+  expect(commit(base, split, 'claude', 3).approval.state).toBe('approved')
+})
+
 test('H8: a set after approval voids it', () => {
   const plan = approved()
   expect(commit(plan, ok(setPlan(plan, 'Other', [{ title: 'New' }], 3)), 'claude', 3).approval.state).toBe('draft')
