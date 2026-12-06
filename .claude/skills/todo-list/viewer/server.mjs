@@ -34,6 +34,8 @@ export const DEFAULT_ACCENT = '#d97757'
 // server that reports another one, so an old read-only server never keeps serving the builder page.
 export const PROTOCOL = 5
 export const MAX_BODY_BYTES = 64 * 1024
+// How long an oversized request's socket stays open after the 413 so the client can read it.
+const CLOSE_GRACE_MS = 200
 export const MAX_OPS = 50
 export const MAX_DETAIL = 2000
 export const MAX_DONE_WHEN = 400
@@ -208,14 +210,14 @@ export const stateOf = (record, now) => {
   return now - record.updatedAt > INACTIVE_AFTER_MS ? 'inactive' : 'live'
 }
 
-// Splits records into what to show (with `state`) and what to delete. By age of updatedAt, ended or not:
-// hidden after a day, deleted after a week.
+// Splits records into what to show (with `state`) and what to delete. By age of updatedAt: anything is
+// hidden after a day, but only an ended session is deleted, after a week. A live one that went quiet is kept.
 export const filterSessions = (records, now) => {
   const show = []
   const remove = []
   for (const record of records) {
     const age = now - record.updatedAt
-    if (age > DELETE_AFTER_MS) remove.push(record)
+    if (age > DELETE_AFTER_MS && record.ended === true) remove.push(record)
     else if (age <= HIDE_AFTER_MS) show.push({ ...record, state: stateOf(record, now) })
   }
 
@@ -374,13 +376,8 @@ export const createSessionStore = dir => {
       }
       const { show, remove } = filterSessions(parsed.map(entry => entry.record), now)
       if (remove.length > 0) {
-        for (const entry of parsed.filter(item => remove.includes(item.record))) {
-          try {
-            fs.unlinkSync(entry.file)
-          } catch {
-            // Already gone.
-          }
-        }
+        // removeEndedSession re-reads the snapshot, so a session resumed since the parse is spared.
+        for (const record of remove) removeEndedSession(dir, record.sessionId)
         cachedSignature = null
       }
 
@@ -611,13 +608,25 @@ export const startServer = ({
       let size = 0
       let over = false
       req.on('data', chunk => {
+        if (over) return
         size += chunk.length
-        if (size > MAX_BODY_BYTES) over = true
-        else chunks.push(chunk)
+        if (size <= MAX_BODY_BYTES) {
+          chunks.push(chunk)
+
+          return
+        }
+        // Answer at once and stop reading. Closing the socket with unread data resets the connection and can drop
+        // the 413 before the client reads it, so there is no Connection: close here: the paused request keeps the
+        // socket open and it is destroyed a moment after the 413 has gone out.
+        over = true
+        chunks.length = 0
+        req.pause()
+        res.once('finish', () => setTimeout(() => req.destroy(), CLOSE_GRACE_MS).unref())
+        fail(413, 'Body too large')
       })
       req.on('error', () => {})
       req.on('end', () => {
-        if (over) return fail(413, 'Body too large', { Connection: 'close' })
+        if (over) return undefined
         let body
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -745,7 +754,7 @@ export const startServer = ({
         const session = shown.find(item => item.sessionId === id)
         if (session === undefined) return json(404, { error: 'Unknown session' })
 
-        return readChains({ cwd: session.cwd, sessions: shown, sessionId: id, maxBytes: MAX_FILE_BYTES }).then(
+        return readChains({ cwd: session.cwd, sessions: shown, maxBytes: MAX_FILE_BYTES }).then(
           result => json(200, result),
           () => json(500, { error: 'Could not read chains' }),
         )

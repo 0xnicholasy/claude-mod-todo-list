@@ -125,25 +125,31 @@ test('a session without a tombstone is live, then inactive after 6 hours', () =>
   assert.deepEqual(states, { fresh: 'live', quiet: 'inactive', done: 'ended' })
 })
 
-test('anything older than a day is hidden and older than a week deleted, by updatedAt', () => {
+test('anything older than a day is hidden and an ended session older than a week deleted, by updatedAt', () => {
   const old = record('old', { updatedAt: NOW - HIDE_AFTER_MS - 1 })
   const oldEnded = record('oldEnded', { ended: true, updatedAt: NOW - HIDE_AFTER_MS - 1 })
-  const ancient = record('ancient', { updatedAt: NOW - DELETE_AFTER_MS - 1 })
-  const { show, remove } = filterSessions([record('now'), old, oldEnded, ancient], NOW)
+  const ancient = record('ancient', { ended: true, updatedAt: NOW - DELETE_AFTER_MS - 1 })
+  const idle = record('idle', { updatedAt: NOW - DELETE_AFTER_MS - 1 })
+  const { show, remove } = filterSessions([record('now'), old, oldEnded, ancient, idle], NOW)
   assert.deepEqual(show.map(r => r.sessionId), ['now'])
   assert.deepEqual(remove.map(r => r.sessionId), ['ancient'])
 })
 
-test('readSessions skips junk, wrong versions and oversize files, and deletes week-old files live or ended', () => {
+test('readSessions skips junk, wrong versions and oversize files, and deletes week-old ended files with their inbox and ack', () => {
   const scratch = temp('todo-read-')
   fs.writeFileSync(path.join(scratch, 'ok.json'), JSON.stringify(record('ok')))
   fs.writeFileSync(path.join(scratch, 'bad.json'), '{not json')
   fs.writeFileSync(path.join(scratch, 'v2.json'), JSON.stringify(record('v3', { v: 3 })))
   fs.writeFileSync(path.join(scratch, 'big.json'), JSON.stringify(record('big', { pad: 'x'.repeat(600 * 1024) })))
-  fs.writeFileSync(path.join(scratch, 'old.json'), JSON.stringify(record('old', { updatedAt: NOW - DELETE_AFTER_MS - 1 })))
+  fs.writeFileSync(path.join(scratch, 'old.json'), JSON.stringify(record('old', { ended: true, updatedAt: NOW - DELETE_AFTER_MS - 1 })))
+  fs.writeFileSync(path.join(scratch, 'old.inbox.jsonl'), '{}\n')
+  fs.writeFileSync(path.join(scratch, 'old.ack.json'), JSON.stringify({ seq: 1, results: [] }))
+  fs.writeFileSync(path.join(scratch, 'idle.json'), JSON.stringify(record('idle', { updatedAt: NOW - DELETE_AFTER_MS - 1 })))
+  fs.writeFileSync(path.join(scratch, 'idle.inbox.jsonl'), '{}\n')
   fs.writeFileSync(path.join(scratch, 'note.txt'), 'ignore me')
   assert.deepEqual(readSessions(scratch, NOW).map(r => r.sessionId), ['ok'])
-  assert.equal(fs.existsSync(path.join(scratch, 'old.json')), false)
+  for (const name of ['old.json', 'old.inbox.jsonl', 'old.ack.json']) assert.equal(fs.existsSync(path.join(scratch, name)), false, name)
+  for (const name of ['idle.json', 'idle.inbox.jsonl']) assert.equal(fs.existsSync(path.join(scratch, name)), true, name)
   assert.equal(fs.existsSync(path.join(scratch, 'big.json')), true)
   fs.rmSync(scratch, { recursive: true, force: true })
 })
@@ -432,6 +438,40 @@ test('POST ops is refused without the cookie (401), with a wrong or missing Orig
   assert.equal((await post(running.port, 'e1', { csrf: MASTER })).status, 403)
   assert.equal((await post(running.port, 'e1', { csrf: null })).status, 403)
   assert.deepEqual(inboxLines('e1'), [])
+})
+
+test('POST ops answers 413 and stops reading a chunked body that grows past the cap', async () => {
+  fs.writeFileSync(path.join(dir, 'e2c.json'), JSON.stringify(record2('e2c')))
+  const piece = Buffer.alloc(64 * 1024, 'x')
+  const total = 400
+  const outcome = await new Promise(resolve => {
+    let status = 0
+    let sent = 0
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: running.port,
+        path: '/api/sessions/e2c/ops',
+        method: 'POST',
+        headers: { Host: `127.0.0.1:${running.port}`, Cookie: COOKIE, Origin: `http://127.0.0.1:${running.port}`, 'X-TLV-CSRF': CSRF, 'Content-Type': 'application/json' },
+      },
+      res => {
+        status = res.statusCode
+        res.resume()
+      },
+    )
+    req.on('error', () => {})
+    req.on('close', () => resolve({ status, sent }))
+    const next = () => {
+      if (sent >= total || req.destroyed) return req.destroyed ? undefined : req.end()
+      sent += 1
+      if (req.write(piece)) setImmediate(next)
+      else req.once('drain', next)
+    }
+    next()
+  })
+  assert.equal(outcome.status, 413)
+  assert.ok(outcome.sent < total, `client wrote all ${outcome.sent} chunks`)
 })
 
 test('POST ops checks content type (415), size (413), session (400/404/409) and op shape (400)', async () => {
