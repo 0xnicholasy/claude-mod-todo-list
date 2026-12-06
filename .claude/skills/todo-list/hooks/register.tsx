@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { CommandPresentation, EngineInterface, Register } from 'claude-code'
+import type { CommandPresentation, EngineInterface, Register, RenderSurface } from 'claude-code'
 import type { ActivityPhase, Plan, PlanToolState, SnapshotState, TaskState } from '../types'
 import { emptyActivity, reduceActivity } from './activity'
 import type { ActivityEvent } from './activity'
@@ -7,7 +7,7 @@ import { needsRefit } from './fit'
 import type { PaneFit } from './fit'
 import { approvalOf, approvalRequired, approvalWaitText, approvedPromptText, approvePlan, awaitingApproval, commit } from './approval'
 import type { ApproveResult } from './approval'
-import { ackText, applyBatch, editNote, emptyAck, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
+import { ackText, applyBatch, changesCut, editNote, emptyAck, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { AckResult, BatchOutcome, InboxBatch } from './edits'
 import type { GateDecision, GateTransition } from './gate'
 import { FILE_WRITER_TOOLS, INSTRUCTION_ID, INSTRUCTION_TEXT, onNewPrompt, onPlanTouched, planContext, SHELL_TOOLS, transition } from './gate'
@@ -25,10 +25,12 @@ import {
   touchesPlan,
 } from './plan-tool'
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
+import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
+import { COPIED_TEXT, copyFailedText, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, GAP, NOT_OPENED_TEXT, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
 // D4: the registered name is `mcp__<plugin>__<name>`, confirmed by the T01 spike (Q1).
@@ -106,6 +108,10 @@ const planTool = atom({ plugin: 'todo-list', key: 'planTool' } as const, {
   name: null,
   offered: false,
 } as PlanToolState)
+// Fingerprint of the last plan text the model received in full (a plan tool result, the per-prompt note,
+// an approval or edit note), or null when it holds none: a new session, a cleared plan or a compaction.
+// The plan is resent only when the current text differs.
+const sentPlan = atom({ plugin: 'todo-list', key: 'sentPlan' } as const, null as string | null)
 
 // Where and as whom this session writes its plan for the web viewer. `dir` stays null when the
 // webViewer option is off or the environment names no directory, and nothing is written then.
@@ -124,6 +130,8 @@ const snapshot = atom({ plugin: 'todo-list', key: 'snapshot' } as const, {
 
 // What the pane was last re-opened for; null until the first re-open. Written only from refitPane
 // (state writes are refused while a render draws).
+// The port of the last viewer launch this session. The pane draws it; a login code is never kept.
+const viewerAddress = atom({ plugin: 'todo-list', key: 'viewerAddress' } as const, null as { port: number } | null)
 const paneFit = atom({ plugin: 'todo-list', key: 'paneFit' } as const, null as PaneFit | null)
 
 // Whether the first prompt may still open the pane: 'armed' at an eligible session.start, 'done'
@@ -331,22 +339,53 @@ async function ensureViewer($: EngineInterface, dir: string): Promise<{ url: str
   return { error: NO_NODE_TEXT }
 }
 
-// Starts the viewer and opens it in the default browser. `url` is set when the server is up.
-async function launchViewer($: EngineInterface, enabled: boolean): Promise<{ text: string; url?: string }> {
-  if (!enabled) return { text: 'The web viewer is off. Turn on the webViewer option to use /todo web.' }
+// ensureViewer for the session's snapshot folder, and the port it answered with is kept for the pane.
+async function startViewer($: EngineInterface): Promise<{ url: string } | { error: string }> {
   const known = (await read($, snapshot)).dir
   const dir = known ?? snapshotDir(await envOf($, 'CLAUDE_CONFIG_DIR'), await envOf($, 'HOME'))
-  if (dir === undefined) return { text: 'Could not find the home directory for the viewer.' }
+  if (dir === undefined) return { error: 'Could not find the home directory for the viewer.' }
   const started = await ensureViewer($, dir)
-  if ('error' in started) return { text: started.error }
+  if ('url' in started) {
+    const port = portOf(started.url)
+    if (port !== undefined) await update($, viewerAddress, () => ({ port }))
+  }
+
+  return started
+}
+
+// Starts the viewer and opens it in the default browser. `url` is set when the server is up, and
+// `opened` when the browser opener also succeeded.
+async function launchViewer($: EngineInterface, enabled: boolean): Promise<{ text: string; url?: string; opened: boolean }> {
+  if (!enabled) return { text: 'The web viewer is off. Turn on the webViewer option to use /todo web.', opened: false }
+  const started = await startViewer($)
+  if ('error' in started) return { text: started.error, opened: false }
   const opener = browserOpener((await $.process.run(['uname', '-s'], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined))?.stdout ?? '')
-  if (opener === undefined) return { text: `Plan viewer: ${started.url} (open it in your browser)`, url: started.url }
-  const opened = await $.process.run([opener, started.url], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
+  if (opener === undefined) return { text: `Plan viewer: ${started.url} (open it in your browser)`, url: started.url, opened: false }
+  const ran = await $.process.run([opener, started.url], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
+  const opened = ran?.exitCode === 0
 
   return {
-    text: opened?.exitCode === 0 ? `Plan viewer: ${started.url}` : `Plan viewer: ${started.url} (open it in your browser)`,
+    text: opened ? `Plan viewer: ${started.url}` : `Plan viewer: ${started.url} (open it in your browser)`,
     url: started.url,
+    opened,
   }
+}
+
+// The pane's Open button: what `/todo web` does. The browser opening is the success signal, so only a
+// failure is toasted. A server that started without a browser gets a hint, never the login URL:
+// a toast is seen by whoever looks at the terminal, and the code in it would be live for 2 minutes.
+async function pressOpen($: EngineInterface): Promise<void> {
+  const out = await launchViewer($, (await read($, settings)).webViewer)
+  if (out.opened) return
+  $.ui.toast(out.url === undefined ? out.text : NOT_OPENED_TEXT)
+}
+
+// The pane's Copy button: a fresh one-time login link on the clipboard, without opening the browser.
+async function pressCopy($: EngineInterface, surface: RenderSurface): Promise<void> {
+  const started = await startViewer($)
+  if ('error' in started) return void $.ui.toast(started.error)
+  const copied = await $.ui.copy({ text: started.url, surface })
+  $.ui.toast(copied.isCopied ? COPIED_TEXT : copyFailedText(copied.reason))
 }
 
 // `/todo web`.
@@ -392,7 +431,7 @@ function debugLog($: EngineInterface, text: string): void {
 // `/todo` re-opens at the height the plan wants now.
 async function openPane($: EngineInterface, resize = false): Promise<void> {
   const [p, a] = await Promise.all([read($, plan), read($, activity)])
-  const rows = paneRows(p, a)
+  const rows = paneRows(p, a, (await read($, settings)).webViewer ? FOOTER_ROWS : 0)
   if (resize && (await $.ui.panes()).some(pane => pane.id === PANE)) await $.ui.close({ id: PANE })
   await $.ui.open({ id: PANE, title: 'Plan', rows, columns: PANE_COLUMNS })
 }
@@ -473,6 +512,7 @@ async function runTodoCommand(
   // the builder wrote before it.
   await commitPlan($, 'user', await $.clock.now(), cur => ({ plan: { ...emptyPlan(), issued: cur.issued, structureRev: (cur.rev ?? 0) + 1 } }))
   await update($, task, () => EMPTY_TASK)
+  await update($, sentPlan, () => null)
   await refreshStatus($)
 
   return { text: 'Plan cleared.' }
@@ -734,15 +774,32 @@ async function tellClaude($: EngineInterface, text: string): Promise<string | un
   return undefined
 }
 
-async function planContextText($: EngineInterface): Promise<string> {
+// The plan text for a note to the model, or '' when the model already holds this exact plan (or there is
+// none), with the fingerprint to record once the text was delivered (markSent). Recording before delivery
+// would leave the model believed to hold a plan it never got.
+type PlanContext = { text: string; print: string | null }
+async function planContextText($: EngineInterface): Promise<PlanContext> {
   const name = (await read($, planTool)).name ?? PLAN_TOOL_FULL_NAME
+  const current = await read($, plan)
+  const text = planContext(current, name, formatForModel)
+  if (text === undefined) return { text: '', print: null }
+  const print = fingerprint(formatForModel(current))
+  if (!shouldSendPlan(print, await read($, sentPlan))) return { text: '', print: null }
 
-  return planContext(await read($, plan), name, formatForModel) ?? ''
+  return { text, print }
+}
+
+async function markSent($: EngineInterface, print: string | null): Promise<void> {
+  if (print !== null) await update($, sentPlan, () => print)
 }
 
 // The user approved: Claude starts, at once when idle, else it reads the note.
 async function startAfterApproval($: EngineInterface, rev: number): Promise<string | undefined> {
-  return tellClaude($, approvedPromptText(rev, await planContextText($)))
+  const ctx = await planContextText($)
+  const warning = await tellClaude($, approvedPromptText(rev, ctx.text))
+  await markSent($, ctx.print)
+
+  return warning
 }
 
 // `/todo approve`: approves the revision the plan has now.
@@ -832,13 +889,22 @@ async function applyInboxBatch($: EngineInterface, dir: string, sessionId: strin
   if (done.plan !== before) await update($, task, onPlanTouched)
   await refreshStatus($)
   const warnings: string[] = []
-  if (done.changes.length > 0) await appendNote($, editNote(done.changes, formatForModel(done.plan)))
+  if (done.changes.length > 0) {
+    // The tree rides the note only when the model needs it: it was not holding the plan before the edit, or
+    // the edit renumbered, added, removed or moved steps, changed a how, done-when or note text or a long title, moved the current step, or the change list is cut.
+    const known = await read($, sentPlan)
+    const sendTree = known !== fingerprint(formatForModel(before)) || needsTree(before, done.plan) || changesCut(done.changes)
+    await appendNote($, editNote(done.changes, sendTree ? formatForModel(done.plan) : ''))
+    await update($, sentPlan, () => fingerprint(formatForModel(done.plan)))
+  }
   if (done.approved !== null) {
     const warning = await startAfterApproval($, done.approved.rev)
     if (warning !== undefined) warnings.push(warning)
   }
   for (const text of done.messages) {
-    const warning = await tellClaude($, messageText(text, await planContextText($)))
+    const ctx = await planContextText($)
+    const warning = await tellClaude($, messageText(text, ctx.text))
+    await markSent($, ctx.print)
     if (warning !== undefined) warnings.push(warning)
   }
   if (warnings.length > 0) await recordAck($, dir, sessionId, { ...result, warning: warnings[0] })
@@ -899,8 +965,10 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   if ('error' in parsed) return parsed.error
   const now = await $.clock.now()
   let applied = { error: 'Error: plan unchanged.' } as PlanApplied
+  const known = await read($, sentPlan)
   const committed = await commitPlan($, 'claude', now, cur => {
-    applied = applyPlanOp(cur, parsed.parsed, now)
+    // An update answers with a short line only when the model holds the plan it changes.
+    applied = applyPlanOp(cur, parsed.parsed, now, known === null || known !== fingerprint(formatForModel(cur)))
 
     return 'error' in applied ? applied : { plan: applied.plan }
   })
@@ -908,6 +976,10 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   if (touchesPlan(parsed.parsed)) await update($, task, onPlanTouched)
   await refreshStatus($)
   if ('error' in committed) return committed.error
+  // The model now holds this plan: it got the tree, or made the update itself. `show` with an id is one step only.
+  if (!(parsed.parsed.op === 'show' && parsed.parsed.id !== undefined)) {
+    await update($, sentPlan, () => fingerprint(formatForModel(committed.next)))
+  }
   const needsUser = await approvalIsRequired($)
   if (needsUser && isNewDraft(committed.prev, committed.next)) void guard($, 'open builder', undefined, () => maybeOpenBuilder($))
 
@@ -1185,6 +1257,17 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Observe only: after a compaction the model may no longer hold the plan, so the next prompt resends it.
+  // A subagent's compaction (agentId set) leaves the main conversation alone.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    // A precompute installs nothing and a skip leaves the conversation as it is; the model still holds the plan.
+    const compacted = e.trigger !== 'precompute' && !('skip' in result)
+    if (e.agentId === undefined && compacted) await guard($, 'compact resend', undefined, () => update($, sentPlan, () => null))
+
+    return result
+  })
+
   // The subagent's turn.complete carries agentId; the reducer ignores it (T01 Q7).
   on('turn.complete', async ($, e, next) => {
     await guard($, 'turn.complete', undefined, () =>
@@ -1315,6 +1398,7 @@ export const register: Register = (on, options) => {
     await guard($, 'snapshot resume', undefined, async () => {
       if (!webViewer) return
       if ((await read($, snapshot)).sessionId !== (await $.session.id())) {
+        await update($, sentPlan, () => null)
         await resolveSnapshot($, await $.session.cwd(), webViewer, accentConfig)
         await seedInbox($)
       }
@@ -1325,12 +1409,13 @@ export const register: Register = (on, options) => {
       await update($, task, t => onNewPrompt(t, current, e.text))
     })
     await guard($, 'turn.start activity', undefined, () => applyActivity($, { type: 'turnStart' }))
-    // D12: the plan rides each new prompt as a user-role row the model reads (the person does not
-    // see it as typed), which also resyncs ids after a compaction.
+    // D12: the plan rides a new prompt as a user-role row the model reads (the person does not see it as
+    // typed) when it differs from what the model last received, so ids resync after a compaction.
     await guard($, 'plan context', undefined, async () => {
-      const name = (await read($, planTool)).name ?? PLAN_TOOL_FULL_NAME
-      const text = planContext(await read($, plan), name, formatForModel)
-      if (text !== undefined) await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+      const ctx = await planContextText($)
+      if (ctx.text === '') return
+      await appendNote($, ctx.text)
+      await markSent($, ctx.print)
     })
 
     return next(e)
@@ -1345,14 +1430,18 @@ export const register: Register = (on, options) => {
         return <Text>Plan failed to draw.</Text>
       },
       async () => {
-        const { Box, Text } = $.ui.resolve(e)
+        const { Box, Text, Button } = $.ui.resolve(e)
         const [p, a, override] = await Promise.all([read($, plan), read($, activity), read($, accentOverride)])
         // The engine clips the body to scroll.bodyRows, so the tree must fit that and not the
         // whole terminal, or the bottom (usually the current step) is cut off silently.
         const bodyRows = e.props.scroll?.bodyRows ?? 0
-        const maxLines = bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)
         // bodyColumns is the room inside the pane frame; the viewport is the whole terminal.
         const width = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
+        const address = await read($, viewerAddress)
+        const footer = footerModel({ webViewer, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows })
+        // The footer's row comes out of the tree's budget, never out of the current step.
+        const footerRows = footer === null ? 0 : FOOTER_ROWS
+        const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
         const accent = override ?? accentConfig
         // The host keeps the size a pane opened at, and a change of height alone does not redraw
         // it. A render that sees another terminal size, placement or plan height re-opens it.
@@ -1362,7 +1451,7 @@ export const register: Register = (on, options) => {
             columns: e.viewport.columns,
             rows: e.viewport.rows,
             placement: e.props.placement,
-            wantRows: paneRows(p, a),
+            wantRows: paneRows(p, a, webViewer ? FOOTER_ROWS : 0),
           }
           const prev = await read($, paneFit)
           if (needsRefit(prev, fit)) {
@@ -1389,6 +1478,30 @@ export const register: Register = (on, options) => {
                     ))}
               </Text>
             ))}
+            {footer !== null && (
+              // footerModel sized these parts to the width, so the row never wraps.
+              <Box key="viewer-footer">
+                <Text dimColor>{WEB_PREFIX}</Text>
+                {footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
+                <Button
+                  key="viewer-open"
+                  hotkey={OPEN_HOTKEY}
+                  plain
+                  label={OPEN_LABEL}
+                  onPress={() => void guard($, 'viewer open', undefined, () => pressOpen($))}
+                />
+                {footer.showCopy && <Text>{GAP}</Text>}
+                {footer.showCopy && (
+                  <Button
+                    key="viewer-copy"
+                    hotkey={COPY_HOTKEY}
+                    plain
+                    label={COPY_LABEL}
+                    onPress={press => void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))}
+                  />
+                )}
+              </Box>
+            )}
           </Box>
         )
       },

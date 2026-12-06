@@ -472,3 +472,9 @@ test('paneRows asks for what the tree wants, clamped to 6..20', () => {
   const huge = planOf(...Array.from({ length: 40 }, (_, i) => node(`${i + 1}`, 'pending')))
   expect(paneRows(huge, idle)).toBe(20)
 })
+
+test('paneRows adds the extra rows a footer needs and still clamps to the max', () => {
+  expect(paneRows(owner(), idle, 1)).toBe(13)
+  const huge = planOf(...Array.from({ length: 40 }, (_, i) => node(`${i + 1}`, 'pending')))
+  expect(paneRows(huge, idle, 1)).toBe(20)
+})

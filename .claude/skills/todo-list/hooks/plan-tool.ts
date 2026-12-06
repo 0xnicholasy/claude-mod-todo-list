@@ -1,5 +1,6 @@
 import {
   addNodes,
+  currentNode,
   depthIn,
   MAX_DEPTH,
   MAX_DETAIL,
@@ -25,34 +26,34 @@ export type PlanOpName = (typeof PLAN_OPS)[number]
 
 const PLAN_STATUSES: readonly PlanStatus[] = ['pending', 'in_progress', 'completed', 'blocked', 'skipped']
 
+// Sent with every request, so every word costs on every turn: each rule is stated once, here or in the
+// gate's system-prompt line (gate.ts INSTRUCTION_TEXT), never in both.
 export const PLAN_TOOL_DESCRIPTION = [
-  'Keep a plan tree for the current task. Call op "set" once at the start of any task that needs tools, with a short title and the steps as nodes (children nest up to 3 levels).',
-  'Put steps that do not conflict (different files, independent subagents) under one parent with "parallel": true and run them concurrently; outside a parallel group keep exactly one leaf in_progress at a time, and mark each leaf completed with op "update" as soon as it is done.',
-  'If a step cannot proceed or is dropped, set it to blocked or skipped and give a note that says why.',
-  'Use op "add" to attach new subtasks under a node (or at the top level) when the work grows, op "remove" to drop a node and its subtree, and op "show" to read the current tree and ids.',
-  'A parent node takes its status from its children, so only update leaves.',
-  'Write a detailed plan: for every step give what (title), how (detail) and done when (doneWhen).',
-  'Set owner "user" for steps only the person can do (decisions, credentials, purchases, manual checks, reviews) and "both" for joint steps; never mark a step owned by the user completed, they do it in the workflow builder.',
-  'Op "move" re-parents or reorders a node with its subtree; op "show" with an id returns one step in full.',
-  'When plan approval is on, after writing or changing the plan, end the turn and ask the person to review it in the workflow builder; do not start the work until it is approved.',
+  'Plan tree for the current task.',
+  'Ops: set (title and nodes, children up to 3 levels), add (nodes under parent, or top level), update (leaves only: status and fields), remove (id and subtree), move (id to parent at index), show (whole tree, or one step in full by id).',
+  'Give every step a title, detail (how) and doneWhen.',
+  'A parent takes its status from its children: one leaf in_progress outside a parallel group, completed as soon as it is done; blocked or skipped with a note saying why (when a requirement is unclear, ask, and use the question as the note).',
+  'Steps under a "parallel": true parent run concurrently (several Agent calls in one message).',
+  'owner "user" or "both" marks steps the person does; never complete a user step.',
+  'With approval on, after writing or changing the plan end the turn and ask the person to review it in the workflow builder; do not start until approved.',
 ].join(' ')
 
 // unknown: a JSON Schema fragment is free-form JSON that the engine passes through untouched, so no narrower type exists.
 type SchemaNode = Record<string, unknown>
 
-// Written out level by level because the schema must not use $ref.
-const nodeSchema = (levels: number): SchemaNode => {
+// Written out level by level because the schema must not use $ref. Only the first level carries
+// descriptions: the nested levels repeat the same fields, and the schema rides every request.
+const nodeSchema = (levels: number, described = true): SchemaNode => {
+  const say = (text: string): { description?: string } => (described ? { description: text } : {})
   const properties: Record<string, SchemaNode> = {
-    title: { type: 'string', description: `Short step title, at most ${MAX_TITLE} characters` },
-    activeForm: { type: 'string', description: 'Present-tense form shown while the step runs, e.g. "Writing tests"' },
-    detail: { type: 'string', description: `How to do the step, plain text, at most ${MAX_DETAIL} characters` },
-    doneWhen: { type: 'string', description: `How to tell the step is done, at most ${MAX_DONE_WHEN} characters` },
-    owner: { type: 'string', enum: [...OWNERS], description: 'Who does the step: claude (default), user, or both' },
-    parallel: { type: 'boolean', description: 'True when this parent\'s children do not conflict and may run concurrently; parents only' },
+    title: { type: 'string', ...say(`At most ${MAX_TITLE} characters`) },
+    activeForm: { type: 'string', ...say('Shown while running, e.g. "Writing tests"') },
+    detail: { type: 'string', ...say(`How, at most ${MAX_DETAIL} characters`) },
+    doneWhen: { type: 'string', ...say(`At most ${MAX_DONE_WHEN} characters`) },
+    owner: { type: 'string', enum: [...OWNERS] },
+    parallel: { type: 'boolean', ...say('Children may run concurrently; parents only') },
   }
-  if (levels > 1) {
-    properties.children = { type: 'array', description: 'Substeps', items: nodeSchema(levels - 1) }
-  }
+  if (levels > 1) properties.children = { type: 'array', items: nodeSchema(levels - 1, false) }
 
   return { type: 'object', properties, required: ['title'] }
 }
@@ -61,30 +62,29 @@ const nodeSchema = (levels: number): SchemaNode => {
 export const PLAN_INPUT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
-    op: { type: 'string', enum: [...PLAN_OPS], description: 'What to do with the plan' },
-    title: { type: 'string', description: 'Plan title (op set)' },
-    nodes: { type: 'array', description: 'Steps to create (ops set and add)', items: nodeSchema(MAX_DEPTH) },
-    parent: { type: 'string', description: 'Id of the node to add or move under, e.g. "2" or "2.1"; omit for the top level (ops add, move)' },
+    op: { type: 'string', enum: [...PLAN_OPS] },
+    title: { type: 'string', description: 'Plan title (set)' },
+    nodes: { type: 'array', description: 'set, add', items: nodeSchema(MAX_DEPTH) },
+    parent: { type: 'string', description: 'Node id such as "2.1"; omit for top level (add, move)' },
     updates: {
       type: 'array',
-      description: 'Patches to apply (op update)',
       items: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: 'Node id, e.g. "2.1"' },
-          status: { type: 'string', enum: [...PLAN_STATUSES], description: 'New status; leaves only' },
-          title: { type: 'string', description: 'New title' },
-          detail: { type: 'string', description: `New how-to; empty text clears it; at most ${MAX_DETAIL} characters` },
-          doneWhen: { type: 'string', description: `New acceptance text; empty text clears it; at most ${MAX_DONE_WHEN} characters` },
-          owner: { type: 'string', enum: [...OWNERS], description: 'New owner: claude, user or both' },
-          parallel: { type: 'boolean', description: 'Set or clear the parallel flag; parents only' },
-          note: { type: 'string', description: `Why it is blocked or skipped, at most ${MAX_NOTE} characters; empty text clears it` },
+          id: { type: 'string' },
+          status: { type: 'string', enum: [...PLAN_STATUSES] },
+          title: { type: 'string' },
+          detail: { type: 'string', description: 'Empty text clears' },
+          doneWhen: { type: 'string', description: 'Empty text clears' },
+          owner: { type: 'string', enum: [...OWNERS] },
+          parallel: { type: 'boolean', description: 'Parents only' },
+          note: { type: 'string', description: `Why blocked or skipped, at most ${MAX_NOTE} characters; empty text clears` },
         },
         required: ['id'],
       },
     },
-    id: { type: 'string', description: 'Id of the node to remove (op remove), move (op move) or show in full (op show)' },
-    index: { type: 'number', description: 'Position among the new siblings, from 0 (op move); omit to put it last' },
+    id: { type: 'string', description: 'remove, move, show' },
+    index: { type: 'number', description: 'Position among new siblings from 0 (move); omit for last' },
   },
   required: ['op'],
 }
@@ -322,13 +322,33 @@ export const formatNode = (plan: Plan, id: string): string => {
   lines.push(`How: ${n.detail === undefined ? '(none)' : n.detail}`)
   lines.push(`Done when: ${n.doneWhen === undefined ? '(none)' : clean(n.doneWhen)}`)
   if (n.note !== undefined) lines.push(`Note: ${clean(n.note)}`)
+  // A parent lists its substeps, the way to see what a collapsed finished subtree holds.
+  const below = descendantsOf(plan, n.id)
+  if (below.length > 0) lines.push('Substeps:', ...below.flatMap(d => blockFor(plan, d, false)))
 
   return lines.join('\n')
 }
 
+const descendantsOf = (plan: Plan, id: string): PlanNode[] => {
+  const out: PlanNode[] = []
+  const walk = (parent: string): void => {
+    for (const n of plan.nodes) {
+      if (n.parentId !== parent) continue
+      out.push(n)
+      walk(n.id)
+    }
+  }
+  walk(id)
+
+  return out
+}
+
+const leavesUnder = (plan: Plan, id: string): PlanNode[] => descendantsOf(plan, id).filter(n => !plan.nodes.some(k => k.parentId === n.id))
+
 // Plain text, one node per line, indented by depth: `2.1 [in_progress] Title (note)`. Every node has
 // its id, status, owner (when not Claude) and title; only the in_progress leaves and the first
-// pending leaf carry their how and done-when text. No ANSI, capped.
+// pending leaf carry their how and done-when text. A finished subtree is one line with a count of the
+// substeps it hides. No ANSI, capped.
 export const formatForModel = (plan: Plan): string => {
   if (plan.nodes.length === 0) return 'No plan yet. Call op "set" with a title and nodes to create one.'
   const { done, total } = progress(plan)
@@ -339,7 +359,34 @@ export const formatForModel = (plan: Plan): string => {
   const firstPending = plan.nodes.find(n => leafIds.has(n.id) && n.status === 'pending')
   const withDetail = (n: PlanNode): boolean =>
     leafIds.has(n.id) && (n.status === 'in_progress' || n.id === firstPending?.id)
-  const blocks = plan.nodes.map(n => blockFor(plan, n, withDetail(n)).join('\n'))
+  // A finished subtree (a parent whose leaves are all completed or skipped) prints as its own line and a count.
+  const finished = (n: PlanNode): boolean => {
+    const under = leavesUnder(plan, n.id)
+
+    // A skipped step with a note keeps its reason in view, so its subtree stays listed.
+    return (
+      under.length > 0 &&
+      under.every(l => l.status === 'completed' || l.status === 'skipped') &&
+      !under.some(l => l.status === 'skipped' && l.note !== undefined)
+    )
+  }
+  const hiddenUnder = new Map<string, number>()
+  const hidden = new Set<string>()
+  for (const n of plan.nodes) {
+    if (hidden.has(n.id) || leafIds.has(n.id) || !finished(n)) continue
+    const below = descendantsOf(plan, n.id)
+    hiddenUnder.set(n.id, below.length)
+    for (const d of below) hidden.add(d.id)
+  }
+  const blocks = plan.nodes
+    .filter(n => !hidden.has(n.id))
+    .map(n => {
+      const lines = blockFor(plan, n, withDetail(n))
+      const count = hiddenUnder.get(n.id)
+      if (count !== undefined && lines[0] !== undefined) lines[0] += ` (${count} finished sub-steps hidden; show ${n.id} to list)`
+
+      return lines.join('\n')
+    })
   const out = [head]
   let size = head.length + footer.length
   for (const [i, block] of blocks.entries()) {
@@ -358,7 +405,32 @@ export const formatForModel = (plan: Plan): string => {
   return (out.join('\n') + footer).slice(0, MAX_FORMAT_CHARS)
 }
 
-export const applyPlanOp = (plan: Plan, op: PlanOp, now: number): PlanApplied => {
+// The reply to an update op: what changed and where the plan stands, not the tree. The model made the
+// change itself and already holds the tree.
+const NEXT_TITLE_CHARS = 60
+const MAX_BLOCKED_IDS = 8
+
+export const formatUpdateResult = (plan: Plan, updates: readonly NodeUpdate[]): string => {
+  const counts = new Map<PlanStatus, number>()
+  for (const u of updates) if (u.status !== undefined) counts.set(u.status, (counts.get(u.status) ?? 0) + 1)
+  const changed = [...counts].map(([status, n]) => `${n} ${status}`).join(', ')
+  const { done, total } = progress(plan)
+  const cur = currentNode(plan)
+  const title = cur === null ? '' : clean(cur.title).slice(0, NEXT_TITLE_CHARS)
+  const blocked = plan.nodes.filter(n => n.status === 'blocked' && !plan.nodes.some(k => k.parentId === n.id)).map(n => n.id)
+  const none = blocked.length === 0 ? 'no step left' : `no step ready; ${blocked.length} blocked: ${blocked.slice(0, MAX_BLOCKED_IDS).join(', ')}${blocked.length > MAX_BLOCKED_IDS ? ', ...' : ''}`
+  const next = cur === null ? none : `next: ${cur.id} ${title}`
+  const head = changed === '' ? `Updated ${updates.length} step${updates.length === 1 ? '' : 's'}.` : `Updated: ${changed}.`
+
+  // The next step's how and done-when, in the tree's format: the tree shows them for the current step only.
+  const detail = cur === null ? [] : blockFor(plan, cur, true).slice(1)
+
+  return [`${head} Plan ${done}/${total} done; ${next}`, ...detail].join('\n')
+}
+
+// `fullTree` makes an update answer with the whole tree, for a model that does not hold the current one
+// (after a compaction, or after an edit it was not told about). Every other op answers with the tree.
+export const applyPlanOp = (plan: Plan, op: PlanOp, now: number, fullTree = false): PlanApplied => {
   if (op.op === 'show') {
     if (op.id === undefined) return { plan, text: formatForModel(plan) }
     const text = formatNode(plan, op.id)
@@ -377,6 +449,7 @@ export const applyPlanOp = (plan: Plan, op: PlanOp, now: number): PlanApplied =>
             : removeNode(plan, op.id, now)
   if ('error' in result) return fail(result.error)
   const notes = result.notes === undefined || result.notes.length === 0 ? '' : `\n${result.notes.join('\n')}`
+  const body = op.op === 'update' && !fullTree ? formatUpdateResult(result.plan, op.updates) : formatForModel(result.plan)
 
-  return { plan: result.plan, text: formatForModel(result.plan) + notes }
+  return { plan: result.plan, text: body + notes }
 }

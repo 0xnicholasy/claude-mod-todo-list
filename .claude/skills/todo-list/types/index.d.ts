@@ -118,6 +118,8 @@ declare module 'claude-code' {
       approvalSession: boolean
       interactive: boolean
       settings: { approval: boolean; openBuilder: boolean; webViewer: boolean }
+      // The port of the last viewer launch this session (never a login code); null before any.
+      viewerAddress: { port: number } | null
       inbox: {
         lastAppliedSeq: number
         lastAck: { seq: number; ok: boolean; error?: string; warning?: string } | null
@@ -131,6 +133,7 @@ declare module 'claude-code' {
       accentOverride: string | null
       firstPromptOpen: 'idle' | 'armed' | 'done'
       planTool: { name: string | null; offered: boolean }
+      sentPlan: string | null
       snapshot: {
         dir: string | null
         sessionId: string | null
