@@ -110,3 +110,44 @@ test('the dropped-mirror reasons are fixed strings with no input text in them', 
   }
   expect(DROPPED_NOT_MIRRORED).not.toBe(DROPPED_UNRECOGNISED)
 })
+
+test('a TaskUpdate cannot change the status of a user-owned step, and a TodoWrite keeps what the user set', () => {
+  const plan = withTask()
+  const owned: Plan = { ...plan, nodes: plan.nodes.map(n => ({ ...n, owner: 'user' as const, detail: 'by hand' })) }
+  const refused = ok(ingestTaskUpdate(owned, { taskId: '7', status: 'completed' }, 2))
+  expect(refused.nodes[0]?.status).toBe('pending')
+  expect(ok(ingestTaskUpdate(owned, { taskId: '7', subject: 'Renamed' }, 2)).nodes[0]?.title).toBe('Renamed')
+  const todoPlan = ok(ingestTodoWrite(emptyPlan(), [{ content: 'Ship', status: 'pending' }], 1))
+  const mine: Plan = { ...todoPlan, nodes: todoPlan.nodes.map(n => ({ ...n, owner: 'user' as const, detail: 'by hand' })) }
+  const again = ok(ingestTodoWrite(mine, [{ content: 'Ship', status: 'completed' }], 2))
+  expect(again.nodes[0]).toMatchObject({ owner: 'user', detail: 'by hand', status: 'pending' })
+})
+
+// ---- review fixes H2, H13 --------------------------------------------------------------------
+
+const asResult = (r: IngestResult): { plan: Plan; notes?: string[] } => {
+  if ('plan' in r) return r
+  throw new Error('expected a plan')
+}
+
+test('H13: a refused status change on a user-owned step comes back as a note for Claude', () => {
+  const plan = withTask()
+  const owned: Plan = { ...plan, nodes: plan.nodes.map(n => ({ ...n, owner: 'user' as const })) }
+  const update = asResult(ingestTaskUpdate(owned, { taskId: '7', status: 'completed' }, 2))
+  expect(update.notes).toEqual(['Step 1 is owned by the user; your status change was not applied. Wait for them to tick it in the workflow builder.'])
+  const todoPlan = ok(ingestTodoWrite(emptyPlan(), [{ content: 'Ship', status: 'pending' }], 1))
+  const mine: Plan = { ...todoPlan, nodes: todoPlan.nodes.map(n => ({ ...n, owner: 'user' as const })) }
+  const again = asResult(ingestTodoWrite(mine, [{ content: 'Ship', status: 'completed' }], 2))
+  expect(again.notes?.[0]).toContain('is owned by the user; your status change was not applied')
+  expect(asResult(ingestTaskUpdate(owned, { taskId: '7', subject: 'Renamed' }, 2)).notes).toBeUndefined()
+})
+
+test('H2: a TodoWrite that leaves out a user-owned todo does not drop it, and a TaskUpdate deleted cannot remove one', () => {
+  const todoPlan = ok(ingestTodoWrite(emptyPlan(), [{ content: 'Mine', status: 'pending' }, { content: 'Other', status: 'pending' }], 1))
+  const mine: Plan = { ...todoPlan, nodes: todoPlan.nodes.map(n => (n.title === 'Mine' ? { ...n, owner: 'user' as const } : n)) }
+  const next = ok(ingestTodoWrite(mine, [{ content: 'Other', status: 'pending' }], 2))
+  expect(next.nodes.map(n => n.title).sort()).toEqual(['Mine', 'Other'])
+  const plan = withTask()
+  const owned: Plan = { ...plan, nodes: plan.nodes.map(n => ({ ...n, owner: 'user' as const })) }
+  expect('error' in ingestTaskUpdate(owned, { taskId: '7', status: 'deleted' }, 2)).toBe(true)
+})

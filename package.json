@@ -5,7 +5,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "validate": "claude plugin validate .claude/skills/todo-list",
     "test": "claude plugin test .claude/skills/todo-list",
-    "check": "npm run validate && npm run typecheck && npm run test"
+    "test:viewer": "node --test .claude/skills/todo-list/viewer/*.test.mjs",
+    "check": "npm run validate && npm run typecheck && npm run test && npm run test:viewer"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

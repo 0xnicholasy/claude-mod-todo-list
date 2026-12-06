@@ -1,0 +1,71 @@
+// The web viewer footer of the Plan pane: `Web 127.0.0.1:<port>  w: Open  c: Copy link`. Pure logic
+// only: the pane never draws a login URL (`?c=<code>` works once and for 120 seconds), so it keeps
+// just the port of the last launch. The address is plain text, not a Link: a terminal without OSC 8
+// draws a Link's URL after its text, which would push the footer onto a second row.
+
+// Rows the footer takes from the pane body.
+export const FOOTER_ROWS = 1
+
+export const OPEN_HOTKEY = 'w'
+export const OPEN_LABEL = 'Open'
+export const COPY_HOTKEY = 'c'
+export const COPY_LABEL = 'Copy link'
+export const COPIED_TEXT = 'Login link copied; it works once, within 2 minutes.'
+export const NOT_OPENED_TEXT = 'The viewer is running, but the browser did not open. Press c to copy a login link.'
+
+// The toast for a copy that did not take, by `UiCopyResult.reason`.
+// Keyed by plain string: `$.ui.copy` answers with more reasons than `UiCopyResult` lists (`unanswered`),
+// and a reason added later still gets a sentence.
+const COPY_FAILURES: Readonly<Record<string, string>> = {
+  'no-clipboard': 'this terminal has no clipboard tool.',
+  'no-surface': 'nothing is drawing this session.',
+  unanswered: 'the terminal did not answer.',
+  refused: 'the copy was refused.',
+}
+export const copyFailedText = (reason: string): string => `Could not copy the login link: ${COPY_FAILURES[reason] ?? 'it did not take.'}`
+
+export const WEB_PREFIX = 'Web '
+export const GAP = '  '
+// Narrowest address worth drawing; under this the buttons keep the row alone.
+const MIN_ADDRESS = 6
+// Under this body height the footer would leave the tree too few rows for the current step.
+const MIN_BODY_ROWS = 3
+
+// A plain Button with a hotkey draws as `<hotkey>: <label>` (ButtonProps.plain in the vendored d.ts).
+const buttonWidth = (hotkey: string, label: string): number => hotkey.length + 2 + label.length
+const OPEN_WIDTH = buttonWidth(OPEN_HOTKEY, OPEN_LABEL)
+const COPY_WIDTH = GAP.length + buttonWidth(COPY_HOTKEY, COPY_LABEL)
+
+// The port of a login URL as `viewerUrl` accepts it, else undefined.
+export const portOf = (url: string): number | undefined => {
+  const match = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/\?c=[A-Za-z0-9_-]{20,128}$/.exec(url)
+  const port = match?.[1] === undefined ? NaN : Number(match[1])
+
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined
+}
+
+// What the footer draws, left to right: the prefix, the address and a gap when there is one, Open,
+// then a gap and Copy when `showCopy`. The parts always fit `width`, so the footer stays one row.
+export type FooterModel = { address: string | undefined; showCopy: boolean }
+
+// Null when the footer is not drawn: the option is off, the pane shows a subagent's view, the body
+// is too short to spare a row, or the pane is too narrow for Open.
+export const footerModel = (input: {
+  webViewer: boolean
+  agentView: boolean
+  port: number | null
+  width: number
+  bodyRows: number
+}): FooterModel | null => {
+  if (!input.webViewer || input.agentView) return null
+  if (input.bodyRows > 0 && input.bodyRows < MIN_BODY_ROWS) return null
+  const base = WEB_PREFIX.length + OPEN_WIDTH
+  if (input.width < base) return null
+  if (input.port === null) return { address: undefined, showCopy: false }
+  const showCopy = input.width >= base + COPY_WIDTH
+  const room = input.width - base - (showCopy ? COPY_WIDTH : 0) - GAP.length
+  const full = `127.0.0.1:${input.port}`
+  const address = room >= full.length ? full : room >= MIN_ADDRESS ? `${full.slice(0, room - 1)}…` : undefined
+
+  return { address, showCopy }
+}

@@ -17,7 +17,7 @@ const node = (id: string, status: PlanStatus, extra: Partial<PlanNode> = {}): Pl
   }
 }
 
-const planOf = (...nodes: PlanNode[]): Plan => ({ title: 'Add CSV', nodes, issued: [] })
+const planOf = (...nodes: PlanNode[]): Plan => ({ title: 'Add CSV', nodes, issued: [], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 } })
 const idle: ActivityState = { phase: 'idle', subagents: [], running: [], since: 0 }
 const texts = (lines: { text: string }[]): string[] => lines.map(l => l.text)
 
@@ -120,12 +120,12 @@ test('parent counts sit dim at the right edge of the given width', () => {
 
 test('a long title is not cut at 20 characters at width 80, and is cut with an ellipsis at the width', () => {
   const title = 'Fix the deferred plan tool, then land the whole branch today'
-  const long: Plan = { title, nodes: [node('1', 'in_progress')], issued: [] }
+  const long: Plan = { title, nodes: [node('1', 'in_progress')], issued: [], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 } }
   expect(texts(buildTree(long, idle, { maxLines: 20, width: 80 }))[0]).toBe(title)
   const narrow = texts(buildTree(long, idle, { maxLines: 20, width: 30 }))[0] ?? ''
   expect(narrow).toHaveLength(30)
   expect(narrow.endsWith('…')).toBe(true)
-  const longLeaf: Plan = { title: 'P', nodes: [node('1', 'pending', { title: 'x'.repeat(100) })], issued: [] }
+  const longLeaf: Plan = { title: 'P', nodes: [node('1', 'pending', { title: 'x'.repeat(100) })], issued: [], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 } }
   const row = texts(buildTree(longLeaf, idle, { maxLines: 20, width: 40 })).find(l => l.includes('1 x')) ?? ''
   expect(row).toHaveLength(40)
   expect(row).toContain('…')
@@ -392,7 +392,7 @@ const owner = (): Plan => {
     }
   }
 
-  return { title: 'Six-group demo plan', nodes, issued: [] }
+  return { title: 'Six-group demo plan', nodes, issued: [], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 } }
 }
 
 test('truncation keeps tree order', () => {
@@ -471,4 +471,10 @@ test('paneRows asks for what the tree wants, clamped to 6..20', () => {
   expect(paneRows(owner(), idle)).toBe(12)
   const huge = planOf(...Array.from({ length: 40 }, (_, i) => node(`${i + 1}`, 'pending')))
   expect(paneRows(huge, idle)).toBe(20)
+})
+
+test('paneRows adds the extra rows a footer needs and still clamps to the max', () => {
+  expect(paneRows(owner(), idle, 1)).toBe(13)
+  const huge = planOf(...Array.from({ length: 40 }, (_, i) => node(`${i + 1}`, 'pending')))
+  expect(paneRows(huge, idle, 1)).toBe(20)
 })

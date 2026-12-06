@@ -340,9 +340,10 @@ export const preferredRows = (plan: Plan, activity: ActivityState): number =>
 export const PANE_MIN_ROWS = 6
 export const PANE_MAX_ROWS = 20
 
-// The body height to ask the host for: what the tree wants, clamped.
-export const paneRows = (plan: Plan, activity: ActivityState): number =>
-  Math.min(PANE_MAX_ROWS, Math.max(PANE_MIN_ROWS, preferredRows(plan, activity)))
+// The body height to ask the host for: what the tree wants plus `extraRows` for rows drawn beside
+// it (the viewer footer), clamped.
+export const paneRows = (plan: Plan, activity: ActivityState, extraRows = 0): number =>
+  Math.min(PANE_MAX_ROWS, Math.max(PANE_MIN_ROWS, preferredRows(plan, activity) + extraRows))
 
 export const statusLine = (plan: Plan, activity: ActivityState): string | undefined => {
   const label = activityLabel(activity)

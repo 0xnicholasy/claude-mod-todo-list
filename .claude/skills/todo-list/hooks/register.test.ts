@@ -1,4 +1,4 @@
-import type { CommandRunInput, EngineInterface, On } from 'claude-code'
+import type { CommandRunInput, EngineInterface, On, UiCopyResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { denyText } from './gate'
@@ -27,12 +27,70 @@ const SHOW = { tool: TOOL, op: 'show' }
 let seenIds: string[] = []
 const lastId = (): string => seenIds.at(-1) ?? ''
 
+// What the host answers beneath the snapshot writer: environment variables by name, the files the
+// mod wrote, and every command it ran. A test sets `env` after `setup`; the handlers read it per call.
+let env: Record<string, string> = {}
+let files: Array<{ path: string; text: string }> = []
+// Files the mod can read back (the viewer's inbox, the ack it wrote), by path.
+let disk: Record<string, string> = {}
+let commands: string[][] = []
+type RunResult = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean }
+const ran = (exitCode: number, stdout = '', stderr = ''): RunResult => ({ exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false })
+let runResult: RunResult = ran(0)
+// Programs whose launch rejects (not installed, or timed out), by name, with the error text.
+let runFails: Record<string, string> = {}
+// How long each coming fs.write waits before it lands, in microtask turns and in call order; an empty list means no wait.
+let fsDelays: number[] = []
+let fsFail = false
+// No timers in the test types (types: []), so a wait is a count of microtask turns.
+const turns = async (count: number): Promise<void> => {
+  for (let i = 0; i < count; i += 1) await Promise.resolve()
+}
+const settleLong = async (): Promise<void> => {
+  for (let i = 0; i < 5; i += 1) await settle()
+}
+const TOKEN_URL = 'http://127.0.0.1:47390/?c=abcdefghij0123456789_-ABCDEF'
+
 // The world beneath the mod: a clock, a log sink and a status recorder.
 const setup = (on: On): { logs: string[]; statuses: Array<string | undefined> } => {
   const logs: string[] = []
   const statuses: Array<string | undefined> = []
   seenIds = []
+  env = {}
+  files = []
+  disk = {}
+  commands = []
+  runResult = ran(0)
+  runFails = {}
+  fsDelays = []
+  fsFail = false
   mock.clock(on)
+  on('session.id', async () => ({ value: 'sess-1' }))
+  on('session.cwd', async () => ({ value: '/work/app' }))
+  on('process.run', async (_$, e) => {
+    commands.push([...e.argv])
+    const [program, name] = e.argv
+    if (program !== undefined && runFails[program] !== undefined) throw new Error(runFails[program])
+    if (program === 'printenv') {
+      const value = env[name ?? '']
+
+      return { value: ran(value === undefined ? 1 : 0, value === undefined ? '' : `${value}\n`) }
+    }
+    if (program === 'uname') return { value: ran(0, 'Darwin\n') }
+
+    return { value: runResult }
+  })
+  on('fs.write', async (_$, e) => {
+    if (fsFail) throw new Error('disk full')
+    const delay = fsDelays.shift() ?? 0
+    if (delay > 0) await turns(delay)
+    files.push({ path: e.path, text: e.text })
+    disk[e.path] = e.text
+
+    return { value: undefined }
+  })
+  on('fs.exists', async (_$, e) => ({ value: disk[e.path] !== undefined }))
+  on('fs.read', async (_$, e) => ({ value: disk[e.path] ?? '' }))
   on('tool.call', async (_$, e, next) => {
     seenIds.push(e.tool_use_id)
 
@@ -119,20 +177,37 @@ const recordRows = (on: On): Array<{ type: string; content: string }> => {
   return rows
 }
 
-test('turn.start appends the plan as a user row, and nothing for an empty plan', async ($, on) => {
+test('turn.start appends the plan as a user row only when the model does not hold it, and nothing for an empty plan', async ($, on) => {
   const { logs } = setup(on)
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('store.get', async () => ({ value: undefined }))
   on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  let skipNext = false
+  on('session.compact', async (_$, e) => (skipNext ? { skip: 'vetoed' } : { messages: e.messages }))
   const rows = recordRows(on)
   await $.turn.start({ text: 'hello', turnId: 't1' })
   expect(rows).toEqual([])
+  // The set result already gave the model the tree, so the next prompt adds nothing.
   await $.tool.call(SET)
   await $.turn.start({ text: 'continue', turnId: 't2' })
+  expect(rows).toEqual([])
+  // After a compaction the model may not hold it: the next prompt resends it once.
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'again', turnId: 't3' })
   expect(rows).toHaveLength(1)
   expect(rows[0]?.type).toBe('user')
   expect(rows[0]?.content).toContain(`update it with ${TOOL}`)
   expect(rows[0]?.content).toContain('1.2 [pending] Write')
+  await $.turn.start({ text: 'and again', turnId: 't4' })
+  expect(rows).toHaveLength(1)
+  // A precompute installs nothing and a skip changes nothing: the model still holds the plan.
+  await $.session.compact({ trigger: 'precompute', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after precompute', turnId: 't5' })
+  expect(rows).toHaveLength(1)
+  skipNext = true
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+  await $.turn.start({ text: 'after skip', turnId: 't6' })
+  expect(rows).toHaveLength(1)
   // The prompt itself no longer carries the plan.
   const out = await $.prompt.submit({ text: 'continue', wait: false, origin: USER })
   expect(out.context ?? []).toEqual([])
@@ -198,7 +273,7 @@ test('/todo with no args opens the pane', async ($, on) => {
   expect(opened).toEqual(['todo'])
 })
 
-test('the first prompt opens an unplaced pane once, and later prompts leave it closed', async ($, on) => {
+test('the first prompt opens an unplaced pane once, and later prompts leave it closed', { options: { autoOpenPane: true } }, async ($, on) => {
   setup(on)
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('command.register', async () => ({ value: { command: 'todo' } }))
@@ -233,7 +308,7 @@ test('/todo opens the pane with the dock width and a row count that fits the pla
   // An empty plan is one line, clamped up to 6; the 3-leaf plan's tree is 7 lines.
   expect(asked).toEqual([
     { rows: 6, columns: 56 },
-    { rows: 7, columns: 56 },
+    { rows: 8, columns: 56 },
   ])
 })
 
@@ -254,7 +329,7 @@ test('/todo closes an open pane first so the open asks for the height the plan w
   })
   await $.tool.call(SET)
   await $.command.run(todo(''))
-  expect(calls).toEqual(['close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8'])
 })
 
 test('/todo adds the fullscreen tip only on a wide main-screen layout', async ($, on) => {
@@ -780,7 +855,7 @@ const gateSetup = async (
 const EDIT = { tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' } as const
 const isDenied = (out: { deny?: string }): boolean => out.deny !== undefined
 
-test('gate: Edit is denied before a plan and allowed after a set', async ($, on) => {
+test('gate: Edit is denied before a plan and allowed after a set', { options: { approval: false } }, async ($, on) => {
   const { toasts } = await gateSetup($, on)
   await $.turn.start({ text: 'edit a file', turnId: 't1' })
   const denied = await $.tool.call(EDIT)
@@ -820,6 +895,69 @@ test('gate: /todo off allows Edit and /todo on re-arms the gate', async ($, on) 
   const onReply = await $.command.run(todo('on'))
   expect(onReply.text).toContain('on')
   expect(isDenied(await $.tool.call(EDIT))).toBe(true)
+})
+
+test('gate: emptying a plan that waits for approval does not let Edit through', async ($, on) => {
+  await gateSetup($, on)
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'T', nodes: [{ title: 'A' }] })
+  expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
+  const emptied = await $.tool.call({ tool: TOOL, op: 'remove', id: '1' })
+  // The empty draft names the ways out instead of asking for approval of nothing.
+  expect(String(emptied.result)).toContain('op "set"')
+  const out = await $.tool.call(EDIT)
+  expect(out.result).toBeUndefined()
+  expect(String(out.deny)).toContain('plan is empty')
+  expect(String(out.deny)).toContain('/todo clear')
+})
+
+test('gate: Edit on a symlink that resolves into the builder folder is denied', { options: { approval: false } }, async ($, on) => {
+  // Every hook is registered before the first call through `$`.
+  on('fs.stat', async (_$, e) => {
+    if (e.path === '/work/link.json') return { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: '/cfg/todo-list/viewer.json' } }
+    throw new Error('ENOENT')
+  })
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async () => ({ value: { isPlaced: true as const } }))
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call(SET)
+  expect((await $.tool.call(EDIT)).result).toBe('edited')
+  const out = await $.tool.call({ ...EDIT, file_path: '/work/link.json' })
+  expect(String(out.deny)).toContain("workflow builder's files")
+  // A file that does not exist yet resolves through its nearest existing parent.
+  const viaDir = await $.tool.call({ ...EDIT, file_path: '/work/link.json/sub.json' })
+  expect(String(viaDir.deny)).toContain("workflow builder's files")
+})
+
+test('gate: ".." after a symbolic link is applied to where the link lands, not to its spelling', { options: { approval: false } }, async ($, on) => {
+  // /work/sess links to /cfg/todo-list/sessions, so /work/sess/../viewer.json is /cfg/todo-list/viewer.json
+  // on disk, while the spelling reads /work/viewer.json.
+  on('fs.stat', async (_$, e) => {
+    if (e.path === '/') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/' } }
+    if (e.path === '/work') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/work' } }
+    if (e.path === '/work/sess') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: true, realPath: '/cfg/todo-list/sessions' } }
+    if (e.path === '/cfg/todo-list') return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/cfg/todo-list' } }
+    throw new Error('ENOENT')
+  })
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async () => ({ value: { isPlaced: true as const } }))
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  await $.tool.call(SET)
+  const out = await $.tool.call({ ...EDIT, file_path: '/work/sess/../viewer.json' })
+  expect(String(out.deny)).toContain("workflow builder's files")
+  // A ".." can climb out of a folder not made yet and back into the link.
+  expect(String((await $.tool.call({ ...EDIT, file_path: '/work/newdir/../sess/../viewer.json' })).deny)).toContain("workflow builder's files")
+  expect((await $.tool.call({ ...EDIT, file_path: '/work/app/../notes.md' })).result).toBe('edited')
 })
 
 test('gate: a throw in the gate path allows the call', async ($, on) => {
@@ -943,7 +1081,7 @@ const missSetup = async ($: Engine, on: On, count: number, swapTo: number): Prom
   return world
 }
 
-test('mirror: a TaskCreate that errors on the first attempt and fits on the retry is mirrored', async ($, on) => {
+test('mirror: a TaskCreate that errors on the first attempt and fits on the retry is mirrored', { options: { approval: false } }, async ($, on) => {
   const { statuses, logs } = await missSetup($, on, 60, 30)
   await $.tool.call(CREATE)
   await finish($, 'TaskCreate', { subject: 'Write docs', activeForm: 'Writing docs' }, CREATED)
@@ -989,7 +1127,7 @@ const clearSession = (
 ): ReturnType<Engine['session']['end']> =>
   $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } } as Parameters<typeof $.session.end>[0])
 
-test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the plan unchanged', async ($, on) => {
+test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the plan unchanged', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   const { toasts } = await gateSetup($, on)
   const before = await fullPlan($)
@@ -998,7 +1136,7 @@ test('drop toast: a 60-node plan plus TaskCreate shows one toast and leaves the 
   expect(String((await $.tool.call(SHOW)).result)).toBe(before)
 })
 
-test('drop toast: the toast text carries no subject or title from the input', async ($, on) => {
+test('drop toast: the toast text carries no subject or title from the input', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   const { toasts } = await gateSetup($, on)
   await fullPlan($)
@@ -1009,7 +1147,7 @@ test('drop toast: the toast text carries no subject or title from the input', as
   expect(toasts[0]).not.toMatch(/\d/)
 })
 
-test('drop toast: two concurrent failures show one toast, even when both read the flag as false', async ($, on) => {
+test('drop toast: two concurrent failures show one toast, even when both read the flag as false', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   // `hold` makes the first two reads of the flag wait, so both callers see false before either
   // writes. Only a compare-and-set claim then lets exactly one of them toast; a read-then-write
@@ -1051,7 +1189,7 @@ test('drop toast: a TaskUpdate the tool reported as failed shows no toast and ke
   expect(toasts).toEqual([dropToast(DROPPED_UNRECOGNISED)])
 })
 
-test('drop toast: a session clear re-arms it, any other session end does not', async ($, on) => {
+test('drop toast: a session clear re-arms it, any other session end does not', { options: { approval: false } }, async ($, on) => {
   stubTasks(on)
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
   const { toasts } = await gateSetup($, on)
@@ -1215,9 +1353,9 @@ test('a render at a new viewport size closes and re-opens the pane once with the
   const calls = recordPane(on, true)
   await $.tool.call(SET)
   await drawAt($, 120, 20)
-  expect(calls).toEqual(['close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8'])
   await drawAt($, 120, 45)
-  expect(calls).toEqual(['close todo', 'open todo 7', 'close todo', 'open todo 7'])
+  expect(calls).toEqual(['close todo', 'open todo 8', 'close todo', 'open todo 8'])
 })
 
 test('a render at the same viewport size twice re-opens nothing the second time', async ($, on) => {
@@ -1319,4 +1457,273 @@ test('a saved accent is reapplied at the first turn after /clear resets the atom
   expect(await drawPane($)).toContain(DEFAULT_COLOR)
   await $.turn.start({ text: 'go', turnId: 't1' })
   expect(await drawPane($)).toContain('"color":"magenta"')
+})
+
+// The web viewer: the snapshot writer, the pane opt-in and /todo web.
+const startInteractive = async ($: Engine, on: On): Promise<string[]> => {
+  const opened: string[] = []
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true as const } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+
+  return opened
+}
+
+test('the pane does not open at session.start by default', async ($, on) => {
+  setup(on)
+  expect(await startInteractive($, on)).toEqual([])
+})
+
+test('the pane opens at session.start when autoOpenPane is on', { options: { autoOpenPane: true } }, async ($, on) => {
+  setup(on)
+  expect(await startInteractive($, on)).toEqual(['todo'])
+})
+
+test('/todo with an unknown argument lists the web subcommand', async ($, on) => {
+  setup(on)
+  expect((await $.command.run(todo('nope'))).text).toContain('/todo web')
+})
+
+test('a plan change writes the session snapshot once, and session.end writes the ended record', { options: { approval: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  const path = '/cfg/todo-list/sessions/sess-1.json'
+  expect(files.map(f => f.path)).toEqual([path])
+  await $.tool.call(SET)
+  await settleLong()
+  const live = JSON.parse(files.at(-1)?.text ?? '{}') as { ended: boolean; project: string; plan: { title: string; nodes: unknown[] } }
+  expect(live).toMatchObject({ ended: false, project: 'app', plan: { title: 'Add README section' } })
+  expect(live.plan.nodes).toHaveLength(4)
+  const writes = files.length
+  await $.tool.call(SHOW)
+  await settleLong()
+  expect(files).toHaveLength(writes)
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, plan: { title: 'Add README section' } })
+})
+
+test('a session title from UserPromptSubmit or SessionStart lands in the written snapshot, and the events pass through', { options: { approval: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('classic.SessionStart', async () => ({}))
+  on('classic.UserPromptSubmit', async () => ({}))
+  await startInteractive($, on)
+  const lastName = (): string => (JSON.parse(files.at(-1)?.text ?? '{}') as { name?: string }).name ?? 'missing'
+  expect(lastName()).toBe('')
+  const writes = files.length
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: '  Fix the\nlogin bug ' })
+  await settleLong()
+  expect(lastName()).toBe('Fix the login bug')
+  expect(files.length).toBe(writes + 1)
+  // The same title again writes nothing; an empty or missing one keeps the name.
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: 'Fix the login bug' })
+  await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: '' })
+  await $.classic.UserPromptSubmit({ prompt: 'hi' })
+  await settleLong()
+  expect(files.length).toBe(writes + 1)
+  await $.classic.SessionStart({ source: 'resume', session_title: 'Renamed' })
+  await settleLong()
+  expect(lastName()).toBe('Renamed')
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, name: 'Renamed' })
+})
+
+test('webViewer false writes no snapshot', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  await $.tool.call(SET)
+  await settleLong()
+  expect(files).toEqual([])
+})
+
+test('/todo web starts the viewer, opens the browser and answers the address', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const out = await $.command.run(todo('web'))
+  expect(out.text).toBe(`Plan viewer: ${TOKEN_URL}`)
+  const started = commands.find(c => c[0] === 'node')
+  expect(started?.slice(2)).toEqual(['--ensure', '--dir', '/cfg/todo-list/sessions'])
+  expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
+})
+
+test('/todo web reports why the viewer did not start', async ($, on) => {
+  setup(on)
+  env = { HOME: '/home/me' }
+  runResult = ran(1, '', 'port busy\n')
+  expect((await $.command.run(todo('web'))).text).toBe('The viewer did not start: port busy')
+  expect(commands.some(c => c[0] === 'bun')).toBe(false)
+})
+
+test('/todo web falls through to bun only when node cannot start', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  expect((await $.command.run(todo('web'))).text).toBe(`Plan viewer: ${TOKEN_URL}`)
+  expect(commands.some(c => c[0] === 'bun')).toBe(true)
+})
+
+test('/todo web says Node.js is missing only when both runtimes are missing', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
+  expect((await $.command.run(todo('web'))).text).toBe('Node.js was not found on PATH; install Node 18+ to use /todo web.')
+})
+
+// Mounts the pane on the terminal, so a test can find the footer's elements and press them.
+const mountPane = ($: Engine, bodyRows = 20, view: { agentId?: string } = {}) =>
+  $.ui.mount({
+    plugin: 'todo-list',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'todo',
+    viewport: { columns: 100, rows: 40 },
+    props: { title: 'Plan', isFocused: false, bodyColumns: 80, placement: 'inline', scroll: { offset: 0, bodyRows }, view },
+  })
+
+// Records what the footer's presses copy and toast.
+const recordPress = (on: On): { copied: string[]; toasts: string[]; copyResult: UiCopyResult } => {
+  const out: { copied: string[]; toasts: string[]; copyResult: UiCopyResult } = {
+    copied: [],
+    toasts: [],
+    copyResult: { isCopied: true },
+  }
+  on('ui.copy', async (_$, e) => {
+    out.copied.push(e.text)
+
+    return { value: out.copyResult }
+  })
+  on('ui.toast', async (_$, e) => {
+    out.toasts.push(e.text)
+
+    return { value: undefined }
+  })
+
+  return out
+}
+
+test('the pane footer takes one row from the tree and keeps the current step visible', async ($, on) => {
+  setup(on)
+  const leaves = Array.from({ length: 17 }, (_, i) => ({ title: `Leaf ${i + 1}` }))
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Big plan', nodes: [{ title: 'First', children: leaves }] })
+  await $.tool.call({ tool: TOOL, op: 'update', updates: [{ id: '1.17', status: 'in_progress' }] })
+  const ui = await mountPane($, 6)
+  expect(await ui.find({ key: 'viewer-open' })).toBeDefined()
+  expect(await ui.find({ key: 'viewer-copy' })).toBeUndefined()
+  expect(await ui.find({ text: 'Leaf 17' })).toBeDefined()
+  const rows = (await ui.findAll({ type: 'Text' })).filter(t => t.props.wrap === 'truncate-end')
+  expect(rows).toHaveLength(5)
+})
+
+test('Open in the pane footer starts the viewer and opens the browser, then Copy copies a fresh login link', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(commands.some(c => c[0] === 'node' && c.includes('--ensure'))).toBe(true)
+  expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
+  expect(rec.toasts).toEqual([])
+  // The port is known now, so the footer shows the address and Copy, and never the login code.
+  expect(await ui.find({ type: 'Text', text: /127\.0\.0\.1:47390/ })).toBeDefined()
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
+  expect(JSON.stringify(await ui.drawn())).not.toContain('?c=')
+  await ui.press({ key: 'viewer-copy' })
+  expect(rec.copied).toEqual([TOKEN_URL])
+  expect(rec.toasts).toEqual(['Login link copied; it works once, within 2 minutes.'])
+})
+
+test('Open in the pane footer says so when the browser did not open, without the login link', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  runFails = { open: 'spawn open ENOENT' }
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(rec.toasts).toEqual(['The viewer is running, but the browser did not open. Press c to copy a login link.'])
+})
+
+test('Open in the pane footer toasts why the viewer did not start', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runFails = { node: 'spawn node ENOENT', bun: 'spawn bun ENOENT' }
+  const rec = recordPress(on)
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  expect(rec.toasts).toEqual(['Node.js was not found on PATH; install Node 18+ to use /todo web.'])
+})
+
+test('Copy in the pane footer toasts the reason a copy did not take', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  const rec = recordPress(on)
+  rec.copyResult = { isCopied: false, reason: 'no-clipboard' }
+  const ui = await mountPane($)
+  await ui.press({ key: 'viewer-open' })
+  await ui.press({ key: 'viewer-copy' })
+  expect(rec.toasts).toEqual(['Could not copy the login link: this terminal has no clipboard tool.'])
+})
+
+test('the pane footer is not drawn in a subagent view or a body under 3 rows', async ($, on) => {
+  setup(on)
+  await $.tool.call(SET)
+  const cases: Array<[number, { agentId?: string }, boolean]> = [
+    [20, { agentId: 'agent-1' }, false],
+    [2, {}, false],
+    [3, {}, true],
+  ]
+  for (const [bodyRows, view, drawn] of cases) {
+    const ui = await mountPane($, bodyRows, view)
+    expect((await ui.find({ key: 'viewer-open' })) !== undefined).toBe(drawn)
+    await ui.unmount()
+  }
+})
+
+test('the pane footer is not drawn when webViewer is off', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  await $.tool.call(SET)
+  const ui = await mountPane($)
+  expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
+})
+
+test('overlapping snapshot writes and the tombstone settle on the tombstone with the latest plan', async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  // The next write lands many turns late, behind the later ones.
+  fsDelays = [600]
+  await $.tool.call(SET)
+  await $.tool.call({ ...SET, title: 'Second' })
+  await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as Parameters<typeof $.session.end>[0])
+  await settleLong()
+  await settleLong()
+  expect(files.length).toBeGreaterThan(2)
+  expect(JSON.parse(files.at(-1)?.text ?? '{}')).toMatchObject({ ended: true, plan: { title: 'Second' } })
+})
+
+test('a failing snapshot write leaves the status line and the gate working', async ($, on) => {
+  const { statuses, logs } = setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('tool.call', { tool: 'Edit' }, async () => ({ result: 'edited' }))
+  await startInteractive($, on)
+  fsFail = true
+  await $.tool.call(SET)
+  await settleLong()
+  expect(statuses.at(-1)).toBe('Plan 0/3 · Outline')
+  expect(logs.some(l => l.includes('snapshot threw'))).toBe(true)
+  const allowed = await $.tool.call({ tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' })
+  expect(allowed.deny).toBeUndefined()
 })

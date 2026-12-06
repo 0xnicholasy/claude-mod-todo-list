@@ -1,7 +1,7 @@
 {
   "name": "todo-list",
-  "version": "0.3.1",
-  "description": "Plan trees written by Claude through a plan tool, shown in a pane and status line with live activity.",
+  "version": "0.5.0",
+  "description": "Plan trees written by Claude through a plan tool, shown as a live flowchart in a local web viewer that doubles as a workflow builder (edit, assign owners, approve before Claude starts), a terminal pane and a status line.",
   "author": {
     "name": "0xnicholasy",
     "url": "https://github.com/0xnicholasy"
@@ -14,7 +14,8 @@
     "todo",
     "tasks",
     "pane",
-    "status-line"
+    "status-line",
+    "flowchart"
   ],
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -29,6 +30,30 @@
       "title": "Accent color",
       "description": "Theme key or color for the current step, progress bar and running state (for example claude, magenta, green, #c084fc)",
       "default": "claude"
+    },
+    "webViewer": {
+      "type": "boolean",
+      "title": "Web viewer",
+      "description": "Write each session's plan to ~/.claude/todo-list so the /todo web viewer can show it",
+      "default": true
+    },
+    "autoOpenPane": {
+      "type": "boolean",
+      "title": "Open pane automatically",
+      "description": "Open the plan pane in the terminal at session start",
+      "default": false
+    },
+    "approval": {
+      "type": "boolean",
+      "title": "Wait for plan approval",
+      "description": "Claude waits for you to approve its plan in the workflow builder before it changes anything",
+      "default": true
+    },
+    "openBuilder": {
+      "type": "boolean",
+      "title": "Open the builder for review",
+      "description": "Open the workflow builder in your browser when a plan needs your approval",
+      "default": true
     }
   }
 }

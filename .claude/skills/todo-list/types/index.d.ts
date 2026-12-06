@@ -2,6 +2,10 @@
 // entry that points at an alias. The named types below are for use in code.
 export type PlanStatus = 'pending' | 'in_progress' | 'completed' | 'blocked' | 'skipped'
 export type PlanSource = 'plan' | 'todo' | 'task'
+export type PlanOwner = 'claude' | 'user' | 'both'
+export type PlanActor = 'claude' | 'user'
+export type ApprovalState = 'none' | 'draft' | 'approved'
+export type PlanApproval = { state: ApprovalState; approvedRev: number; approvedAt: number }
 export type PlanNode = {
   id: string
   parentId: string | null
@@ -10,16 +14,29 @@ export type PlanNode = {
   status: PlanStatus
   note?: string
   parallel?: boolean
+  detail?: string
+  doneWhen?: string
+  owner?: PlanOwner
+  editedBy?: PlanActor
+  order?: number
+  addedAfterApproval?: boolean
   source: PlanSource
   externalId?: string
   updatedAt: number
 }
+// `order` is the position among siblings (absent: the last number of the id). `rev` counts applied
+// changes by anyone; `approval` is the state of the user's sign-off ('none' while the plan is empty).
 // `issued` remembers the last child number handed out per parent ('' is the top level), so a
 // removed id is never reused.
 export type Plan = {
   title: string
   nodes: PlanNode[]
   issued: Array<{ parent: string; last: number }>
+  rev: number
+  approval: PlanApproval
+  structureRev?: number
+  lastClaudeRev?: number
+  userEdited?: boolean
 }
 export type TaskState = { open: boolean; planned: boolean; denies: number }
 export type ActivityPhase =
@@ -41,6 +58,21 @@ export type ActivityState = {
   since: number
 }
 export type PlanToolState = { name: string | null; offered: boolean }
+// What the web viewer snapshot writer needs: where to write (null until session.start resolves it
+// or when the environment gives no directory), the session id, `accent` (the plugin option's accent;
+// `/todo color` is read separately), and `lastText`, the last record written without its updatedAt,
+// so an unchanged plan is not written again.
+export type SnapshotState = {
+  dir: string | null
+  sessionId: string | null
+  cwd: string
+  startedAt: number
+  lastText: string
+  ended: boolean
+  accent: string
+  // The session's title from the SessionStart and UserPromptSubmit hook inputs; '' until one names it.
+  name: string
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -55,11 +87,22 @@ declare module 'claude-code' {
           status: 'pending' | 'in_progress' | 'completed' | 'blocked' | 'skipped'
           note?: string
           parallel?: boolean
+          detail?: string
+          doneWhen?: string
+          owner?: 'claude' | 'user' | 'both'
+          editedBy?: 'claude' | 'user'
+          order?: number
+          addedAfterApproval?: boolean
           source: 'plan' | 'todo' | 'task'
           externalId?: string
           updatedAt: number
         }>
         issued: Array<{ parent: string; last: number }>
+        rev: number
+        approval: { state: 'none' | 'draft' | 'approved'; approvedRev: number; approvedAt: number }
+        structureRev?: number
+        lastClaudeRev?: number
+        userEdited?: boolean
       }
       task: { open: boolean; planned: boolean; denies: number }
       activity: {
@@ -72,10 +115,35 @@ declare module 'claude-code' {
         since: number
       }
       enforceSession: boolean
+      approvalSession: boolean
+      interactive: boolean
+      settings: { approval: boolean; openBuilder: boolean; webViewer: boolean }
+      // The port of the last viewer launch this session (never a login code); null before any.
+      viewerAddress: { port: number } | null
+      inbox: {
+        lastAppliedSeq: number
+        lastAck: { seq: number; ok: boolean; error?: string; warning?: string } | null
+        results: Array<{ seq: number; ok: boolean; error?: string; warning?: string }>
+        started: number
+        busy: number
+        pendingAck: string | null
+      }
+      builderOpened: boolean
       dropShown: boolean
       accentOverride: string | null
       firstPromptOpen: 'idle' | 'armed' | 'done'
       planTool: { name: string | null; offered: boolean }
+      sentPlan: string | null
+      snapshot: {
+        dir: string | null
+        sessionId: string | null
+        cwd: string
+        startedAt: number
+        lastText: string
+        ended: boolean
+        accent: string
+        name: string
+      }
       paneFit: { columns: number; rows: number; placement: string; wantRows: number } | null
     }
   }
