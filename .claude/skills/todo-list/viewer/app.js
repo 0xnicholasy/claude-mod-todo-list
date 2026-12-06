@@ -27,6 +27,10 @@ let clampView = view => view
 import('/bounds.mjs')
   .then(module => {
     clampView = module.clampView
+    // A view applied before the module loaded was not clamped: pull it in now.
+    if (chainShown) {
+      if (chainViews.has(chainViewKey)) applyChainView(chainViews.get(chainViewKey))
+    } else if (chart !== null && views.has(chart.view.sessionId)) applyView(views.get(chart.view.sessionId))
   })
   .catch(() => {})
 import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
@@ -2883,8 +2887,11 @@ new ResizeObserver(() => {
   }
   if (chart === null || dragging) return
   const id = chart.view.sessionId
-  // A view the person moved is kept, only pulled back inside the new canvas.
-  if (touched.has(id)) applyView(views.get(id))
+  // A view the person moved is kept, only pulled back inside the new canvas; not while a title is being
+  // typed, since applyView closes the editor (a touch keyboard resizes the canvas as it opens).
+  if (touched.has(id)) {
+    if (editing === null) applyView(views.get(id))
+  }
   else fitView(chart.layout, id)
 }).observe(chartEl)
 setInterval(renderList, TICK_MS)

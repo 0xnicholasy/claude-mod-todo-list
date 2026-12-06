@@ -25,9 +25,6 @@ const hslToHex = (hue, saturation, lightness) => {
   return `#${channel(0)}${channel(8)}${channel(4)}`
 }
 
-// A stable colour per session id, as #rrggbb. The hash picks a step of golden-angle size around the
-// wheel, so ids that hash close together still land far apart. Saturation and lightness are fixed
-// so the colour reads as a stripe or dot on a light and on a dark background.
 // Muted tones, none between violet and magenta (hue 255-335), which look loud on the dark canvas.
 // [hue, light saturation, light lightness, dark saturation, dark lightness]: light reads on white, dark on #0e0e10.
 const TONES = [
