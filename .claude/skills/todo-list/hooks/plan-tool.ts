@@ -25,34 +25,33 @@ export type PlanOpName = (typeof PLAN_OPS)[number]
 
 const PLAN_STATUSES: readonly PlanStatus[] = ['pending', 'in_progress', 'completed', 'blocked', 'skipped']
 
+// Sent with every request, so every word costs on every turn: each rule is stated once, here or in the
+// gate's system-prompt line (gate.ts INSTRUCTION_TEXT), never in both.
 export const PLAN_TOOL_DESCRIPTION = [
-  'Keep a plan tree for the current task. Call op "set" once at the start of any task that needs tools, with a short title and the steps as nodes (children nest up to 3 levels).',
-  'Put steps that do not conflict (different files, independent subagents) under one parent with "parallel": true and run them concurrently; outside a parallel group keep exactly one leaf in_progress at a time, and mark each leaf completed with op "update" as soon as it is done.',
-  'If a step cannot proceed or is dropped, set it to blocked or skipped and give a note that says why.',
-  'Use op "add" to attach new subtasks under a node (or at the top level) when the work grows, op "remove" to drop a node and its subtree, and op "show" to read the current tree and ids.',
-  'A parent node takes its status from its children, so only update leaves.',
-  'Write a detailed plan: for every step give what (title), how (detail) and done when (doneWhen).',
-  'Set owner "user" for steps only the person can do (decisions, credentials, purchases, manual checks, reviews) and "both" for joint steps; never mark a step owned by the user completed, they do it in the workflow builder.',
-  'Op "move" re-parents or reorders a node with its subtree; op "show" with an id returns one step in full.',
-  'When plan approval is on, after writing or changing the plan, end the turn and ask the person to review it in the workflow builder; do not start the work until it is approved.',
+  'Plan tree for the current task.',
+  'Ops: set (title and nodes, children up to 3 levels), add (nodes under parent, or top level), update (leaves only: status and fields), remove (id and subtree), move (id to parent at index), show (whole tree, or one step in full by id).',
+  'Give every step a title, detail (how) and doneWhen.',
+  'A parent takes its status from its children: one leaf in_progress, completed as soon as it is done, blocked or skipped with a note saying why.',
+  'owner "user" or "both" marks steps the person does; never complete a user step.',
+  'With approval on, after writing or changing the plan end the turn and wait for approval.',
 ].join(' ')
 
 // unknown: a JSON Schema fragment is free-form JSON that the engine passes through untouched, so no narrower type exists.
 type SchemaNode = Record<string, unknown>
 
-// Written out level by level because the schema must not use $ref.
-const nodeSchema = (levels: number): SchemaNode => {
+// Written out level by level because the schema must not use $ref. Only the first level carries
+// descriptions: the nested levels repeat the same fields, and the schema rides every request.
+const nodeSchema = (levels: number, described = true): SchemaNode => {
+  const say = (text: string): { description?: string } => (described ? { description: text } : {})
   const properties: Record<string, SchemaNode> = {
-    title: { type: 'string', description: `Short step title, at most ${MAX_TITLE} characters` },
-    activeForm: { type: 'string', description: 'Present-tense form shown while the step runs, e.g. "Writing tests"' },
-    detail: { type: 'string', description: `How to do the step, plain text, at most ${MAX_DETAIL} characters` },
-    doneWhen: { type: 'string', description: `How to tell the step is done, at most ${MAX_DONE_WHEN} characters` },
-    owner: { type: 'string', enum: [...OWNERS], description: 'Who does the step: claude (default), user, or both' },
-    parallel: { type: 'boolean', description: 'True when this parent\'s children do not conflict and may run concurrently; parents only' },
+    title: { type: 'string', ...say(`At most ${MAX_TITLE} characters`) },
+    activeForm: { type: 'string', ...say('Shown while running, e.g. "Writing tests"') },
+    detail: { type: 'string', ...say(`How, at most ${MAX_DETAIL} characters`) },
+    doneWhen: { type: 'string', ...say(`At most ${MAX_DONE_WHEN} characters`) },
+    owner: { type: 'string', enum: [...OWNERS] },
+    parallel: { type: 'boolean', ...say('Children may run concurrently; parents only') },
   }
-  if (levels > 1) {
-    properties.children = { type: 'array', description: 'Substeps', items: nodeSchema(levels - 1) }
-  }
+  if (levels > 1) properties.children = { type: 'array', items: nodeSchema(levels - 1, false) }
 
   return { type: 'object', properties, required: ['title'] }
 }
@@ -61,30 +60,29 @@ const nodeSchema = (levels: number): SchemaNode => {
 export const PLAN_INPUT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
-    op: { type: 'string', enum: [...PLAN_OPS], description: 'What to do with the plan' },
-    title: { type: 'string', description: 'Plan title (op set)' },
-    nodes: { type: 'array', description: 'Steps to create (ops set and add)', items: nodeSchema(MAX_DEPTH) },
-    parent: { type: 'string', description: 'Id of the node to add or move under, e.g. "2" or "2.1"; omit for the top level (ops add, move)' },
+    op: { type: 'string', enum: [...PLAN_OPS] },
+    title: { type: 'string', description: 'Plan title (set)' },
+    nodes: { type: 'array', description: 'set, add', items: nodeSchema(MAX_DEPTH) },
+    parent: { type: 'string', description: 'Node id such as "2.1"; omit for top level (add, move)' },
     updates: {
       type: 'array',
-      description: 'Patches to apply (op update)',
       items: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: 'Node id, e.g. "2.1"' },
-          status: { type: 'string', enum: [...PLAN_STATUSES], description: 'New status; leaves only' },
-          title: { type: 'string', description: 'New title' },
-          detail: { type: 'string', description: `New how-to; empty text clears it; at most ${MAX_DETAIL} characters` },
-          doneWhen: { type: 'string', description: `New acceptance text; empty text clears it; at most ${MAX_DONE_WHEN} characters` },
-          owner: { type: 'string', enum: [...OWNERS], description: 'New owner: claude, user or both' },
-          parallel: { type: 'boolean', description: 'Set or clear the parallel flag; parents only' },
-          note: { type: 'string', description: `Why it is blocked or skipped, at most ${MAX_NOTE} characters; empty text clears it` },
+          id: { type: 'string' },
+          status: { type: 'string', enum: [...PLAN_STATUSES] },
+          title: { type: 'string' },
+          detail: { type: 'string', description: 'Empty text clears' },
+          doneWhen: { type: 'string', description: 'Empty text clears' },
+          owner: { type: 'string', enum: [...OWNERS] },
+          parallel: { type: 'boolean' },
+          note: { type: 'string', description: `Why blocked or skipped, at most ${MAX_NOTE} characters; empty text clears` },
         },
         required: ['id'],
       },
     },
-    id: { type: 'string', description: 'Id of the node to remove (op remove), move (op move) or show in full (op show)' },
-    index: { type: 'number', description: 'Position among the new siblings, from 0 (op move); omit to put it last' },
+    id: { type: 'string', description: 'remove, move, show' },
+    index: { type: 'number', description: 'Position among new siblings from 0 (move); omit for last' },
   },
   required: ['op'],
 }
