@@ -80,7 +80,7 @@ export const SECURITY_HEADERS = {
 }
 
 const LOCKED_PAGE =
-  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><link rel="stylesheet" href="/locked.css"><body><p>Open the viewer with /todo web in Claude Code.</p></body></html>'
+  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><link rel="stylesheet" href="/locked.css"><body><p>Open the viewer with /todo web or the Open button in the Plan pane in Claude Code.</p></body></html>'
 
 export const dirHashOf = dir => createHash('sha256').update(dir).digest('hex').slice(0, 16)
 
