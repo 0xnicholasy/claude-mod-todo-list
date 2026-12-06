@@ -346,16 +346,20 @@ export const applyBatch = (plan: Plan, batch: InboxBatch, now: number): BatchOut
 // ---- texts ----------------------------------------------------------------------------------
 
 // The note appended to the conversation when the user changed the plan mid-run.
+// `planText` is '' when the model already holds the plan, or the edit shows fully in the change list.
 export const editNote = (changes: readonly string[], planText: string): string => {
   let list = changes.join('; ')
   if (list.length > MAX_SUMMARY_CHARS) list = `${list.slice(0, MAX_SUMMARY_CHARS - 3)}...`
 
   // The change list holds only what the user typed (cleaned) and ids; the plan below it can hold Claude's
   // own text, so it sits in a delimited block.
-  return `The user edited the plan in the workflow builder: ${list}.\nCurrent plan:\n-----\n${planText}\n-----`
+  const head = `The user edited the plan in the workflow builder: ${list}.`
+
+  return planText === '' ? head : `${head}\nCurrent plan:\n-----\n${planText}\n-----`
 }
 
-export const messageText = (text: string, planText: string): string => `Message from the workflow builder: ${text}\n\n${planText}`
+export const messageText = (text: string, planText: string): string =>
+  planText === '' ? `Message from the workflow builder: ${text}` : `Message from the workflow builder: ${text}\n\n${planText}`
 
 // ---- the ack file ---------------------------------------------------------------------------
 

@@ -130,7 +130,11 @@ test('applyPlanOp runs set, add, update, remove and show against the plan', () =
   const upd = applyPlanOp(add.plan, parsed(realistic.update), 7)
   if ('error' in upd) throw new Error(upd.error)
   expect(upd.plan.nodes.find(n => n.id === '2.1')?.status).toBe('blocked')
-  expect(upd.text).toContain('2.1 [blocked] Header (flag name?)')
+  expect(upd.text).toMatch(/^Updated: 1 completed, 1 blocked\. Plan \d+\/\d+ done; next: /)
+  expect(upd.text).not.toContain('Plan: CSV export')
+  const full = applyPlanOp(add.plan, parsed(realistic.update), 7, true)
+  if ('error' in full) throw new Error(full.error)
+  expect(full.text).toContain('2.1 [blocked] Header (flag name?)')
 
   const rem = applyPlanOp(upd.plan, parsed(realistic.remove), 8)
   if ('error' in rem) throw new Error(rem.error)
@@ -140,6 +144,18 @@ test('applyPlanOp runs set, add, update, remove and show against the plan', () =
   if ('error' in show) throw new Error(show.error)
   expect(show.plan).toBe(rem.plan)
   expect(show.text).toBe(formatForModel(rem.plan))
+})
+
+test('formatForModel prints a finished subtree as one line with a count and keeps unfinished steps whole', () => {
+  const set = built(setPlan(emptyPlan(), 'T', [{ title: 'Done group', children: [{ title: 'a' }, { title: 'b' }] }, { title: 'Open group', children: [{ title: 'c' }, { title: 'd' }] }], 1))
+  const done = built(updateNodes(set, [{ id: '1.1', status: 'completed' }, { id: '1.2', status: 'skipped', note: 'n/a' }, { id: '2.1', status: 'in_progress' }], 2))
+  const text = formatForModel(done)
+  expect(text).toContain('1 [completed] Done group (2 finished substeps hidden)')
+  expect(text).not.toContain('1.1')
+  expect(text).not.toContain('1.2')
+  expect(text).toContain('2 [in_progress] Open group')
+  expect(text).toContain('2.1 [in_progress] c')
+  expect(text).toContain('2.2 [pending] d')
 })
 
 test('applyPlanOp returns Error-prefixed text for a rejected op and leaves the caller plan untouched', () => {

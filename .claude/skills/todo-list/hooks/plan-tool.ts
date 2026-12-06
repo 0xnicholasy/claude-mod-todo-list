@@ -1,5 +1,6 @@
 import {
   addNodes,
+  currentNode,
   depthIn,
   MAX_DEPTH,
   MAX_DETAIL,
@@ -324,9 +325,26 @@ export const formatNode = (plan: Plan, id: string): string => {
   return lines.join('\n')
 }
 
+const descendantsOf = (plan: Plan, id: string): PlanNode[] => {
+  const out: PlanNode[] = []
+  const walk = (parent: string): void => {
+    for (const n of plan.nodes) {
+      if (n.parentId !== parent) continue
+      out.push(n)
+      walk(n.id)
+    }
+  }
+  walk(id)
+
+  return out
+}
+
+const leavesUnder = (plan: Plan, id: string): PlanNode[] => descendantsOf(plan, id).filter(n => !plan.nodes.some(k => k.parentId === n.id))
+
 // Plain text, one node per line, indented by depth: `2.1 [in_progress] Title (note)`. Every node has
 // its id, status, owner (when not Claude) and title; only the in_progress leaves and the first
-// pending leaf carry their how and done-when text. No ANSI, capped.
+// pending leaf carry their how and done-when text. A finished subtree is one line with a count of the
+// substeps it hides. No ANSI, capped.
 export const formatForModel = (plan: Plan): string => {
   if (plan.nodes.length === 0) return 'No plan yet. Call op "set" with a title and nodes to create one.'
   const { done, total } = progress(plan)
@@ -337,7 +355,29 @@ export const formatForModel = (plan: Plan): string => {
   const firstPending = plan.nodes.find(n => leafIds.has(n.id) && n.status === 'pending')
   const withDetail = (n: PlanNode): boolean =>
     leafIds.has(n.id) && (n.status === 'in_progress' || n.id === firstPending?.id)
-  const blocks = plan.nodes.map(n => blockFor(plan, n, withDetail(n)).join('\n'))
+  // A finished subtree (a parent whose leaves are all completed or skipped) prints as its own line and a count.
+  const finished = (n: PlanNode): boolean => {
+    const under = leavesUnder(plan, n.id)
+
+    return under.length > 0 && under.every(l => l.status === 'completed' || l.status === 'skipped')
+  }
+  const hiddenUnder = new Map<string, number>()
+  const hidden = new Set<string>()
+  for (const n of plan.nodes) {
+    if (hidden.has(n.id) || leafIds.has(n.id) || !finished(n)) continue
+    const below = descendantsOf(plan, n.id)
+    hiddenUnder.set(n.id, below.length)
+    for (const d of below) hidden.add(d.id)
+  }
+  const blocks = plan.nodes
+    .filter(n => !hidden.has(n.id))
+    .map(n => {
+      const lines = blockFor(plan, n, withDetail(n))
+      const count = hiddenUnder.get(n.id)
+      if (count !== undefined && lines[0] !== undefined) lines[0] += ` (${count} finished substeps hidden)`
+
+      return lines.join('\n')
+    })
   const out = [head]
   let size = head.length + footer.length
   for (const [i, block] of blocks.entries()) {
@@ -356,7 +396,26 @@ export const formatForModel = (plan: Plan): string => {
   return (out.join('\n') + footer).slice(0, MAX_FORMAT_CHARS)
 }
 
-export const applyPlanOp = (plan: Plan, op: PlanOp, now: number): PlanApplied => {
+// The reply to an update op: what changed and where the plan stands, not the tree. The model made the
+// change itself and already holds the tree.
+const NEXT_TITLE_CHARS = 60
+
+export const formatUpdateResult = (plan: Plan, updates: readonly NodeUpdate[]): string => {
+  const counts = new Map<PlanStatus, number>()
+  for (const u of updates) if (u.status !== undefined) counts.set(u.status, (counts.get(u.status) ?? 0) + 1)
+  const changed = [...counts].map(([status, n]) => `${n} ${status}`).join(', ')
+  const { done, total } = progress(plan)
+  const cur = currentNode(plan)
+  const title = cur === null ? '' : clean(cur.title).slice(0, NEXT_TITLE_CHARS)
+  const next = cur === null ? 'no step left' : `next: ${cur.id} ${title}`
+  const head = changed === '' ? `Updated ${updates.length} step${updates.length === 1 ? '' : 's'}.` : `Updated: ${changed}.`
+
+  return `${head} Plan ${done}/${total} done; ${next}`
+}
+
+// `fullTree` makes an update answer with the whole tree, for a model that does not hold the current one
+// (after a compaction, or after an edit it was not told about). Every other op answers with the tree.
+export const applyPlanOp = (plan: Plan, op: PlanOp, now: number, fullTree = false): PlanApplied => {
   if (op.op === 'show') {
     if (op.id === undefined) return { plan, text: formatForModel(plan) }
     const text = formatNode(plan, op.id)
@@ -375,6 +434,7 @@ export const applyPlanOp = (plan: Plan, op: PlanOp, now: number): PlanApplied =>
             : removeNode(plan, op.id, now)
   if ('error' in result) return fail(result.error)
   const notes = result.notes === undefined || result.notes.length === 0 ? '' : `\n${result.notes.join('\n')}`
+  const body = op.op === 'update' && !fullTree ? formatUpdateResult(result.plan, op.updates) : formatForModel(result.plan)
 
-  return { plan: result.plan, text: formatForModel(result.plan) + notes }
+  return { plan: result.plan, text: body + notes }
 }

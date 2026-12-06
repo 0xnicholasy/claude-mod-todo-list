@@ -25,6 +25,7 @@ import {
   touchesPlan,
 } from './plan-tool'
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
+import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
@@ -106,6 +107,10 @@ const planTool = atom({ plugin: 'todo-list', key: 'planTool' } as const, {
   name: null,
   offered: false,
 } as PlanToolState)
+// Fingerprint of the last plan text the model received in full (a plan tool result, the per-prompt note,
+// an approval or edit note), or null when it holds none: a new session, a cleared plan or a compaction.
+// The plan is resent only when the current text differs.
+const sentPlan = atom({ plugin: 'todo-list', key: 'sentPlan' } as const, null as string | null)
 
 // Where and as whom this session writes its plan for the web viewer. `dir` stays null when the
 // webViewer option is off or the environment names no directory, and nothing is written then.
@@ -473,6 +478,7 @@ async function runTodoCommand(
   // the builder wrote before it.
   await commitPlan($, 'user', await $.clock.now(), cur => ({ plan: { ...emptyPlan(), issued: cur.issued, structureRev: (cur.rev ?? 0) + 1 } }))
   await update($, task, () => EMPTY_TASK)
+  await update($, sentPlan, () => null)
   await refreshStatus($)
 
   return { text: 'Plan cleared.' }
@@ -734,10 +740,18 @@ async function tellClaude($: EngineInterface, text: string): Promise<string | un
   return undefined
 }
 
+// The plan text for a note to the model, or '' when the model already holds this exact plan (or there is
+// none). Sending it records it as known.
 async function planContextText($: EngineInterface): Promise<string> {
   const name = (await read($, planTool)).name ?? PLAN_TOOL_FULL_NAME
+  const current = await read($, plan)
+  const text = planContext(current, name, formatForModel)
+  if (text === undefined) return ''
+  const print = fingerprint(formatForModel(current))
+  if (!shouldSendPlan(print, await read($, sentPlan))) return ''
+  await update($, sentPlan, () => print)
 
-  return planContext(await read($, plan), name, formatForModel) ?? ''
+  return text
 }
 
 // The user approved: Claude starts, at once when idle, else it reads the note.
@@ -832,7 +846,14 @@ async function applyInboxBatch($: EngineInterface, dir: string, sessionId: strin
   if (done.plan !== before) await update($, task, onPlanTouched)
   await refreshStatus($)
   const warnings: string[] = []
-  if (done.changes.length > 0) await appendNote($, editNote(done.changes, formatForModel(done.plan)))
+  if (done.changes.length > 0) {
+    // The tree rides the note only when the model needs it: it was not holding the plan before the edit, or
+    // the edit renumbered, added, removed or moved steps, or changed a how or done-when text.
+    const known = await read($, sentPlan)
+    const sendTree = known !== fingerprint(formatForModel(before)) || needsTree(before, done.plan)
+    await update($, sentPlan, () => fingerprint(formatForModel(done.plan)))
+    await appendNote($, editNote(done.changes, sendTree ? formatForModel(done.plan) : ''))
+  }
   if (done.approved !== null) {
     const warning = await startAfterApproval($, done.approved.rev)
     if (warning !== undefined) warnings.push(warning)
@@ -899,8 +920,10 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   if ('error' in parsed) return parsed.error
   const now = await $.clock.now()
   let applied = { error: 'Error: plan unchanged.' } as PlanApplied
+  const known = await read($, sentPlan)
   const committed = await commitPlan($, 'claude', now, cur => {
-    applied = applyPlanOp(cur, parsed.parsed, now)
+    // An update answers with a short line only when the model holds the plan it changes.
+    applied = applyPlanOp(cur, parsed.parsed, now, known === null || known !== fingerprint(formatForModel(cur)))
 
     return 'error' in applied ? applied : { plan: applied.plan }
   })
@@ -908,6 +931,10 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   if (touchesPlan(parsed.parsed)) await update($, task, onPlanTouched)
   await refreshStatus($)
   if ('error' in committed) return committed.error
+  // The model now holds this plan: it got the tree, or made the update itself. `show` with an id is one step only.
+  if (!(parsed.parsed.op === 'show' && parsed.parsed.id !== undefined)) {
+    await update($, sentPlan, () => fingerprint(formatForModel(committed.next)))
+  }
   const needsUser = await approvalIsRequired($)
   if (needsUser && isNewDraft(committed.prev, committed.next)) void guard($, 'open builder', undefined, () => maybeOpenBuilder($))
 
@@ -1185,6 +1212,15 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Observe only: after a compaction the model may no longer hold the plan, so the next prompt resends it.
+  // A subagent's compaction (agentId set) leaves the main conversation alone.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) await guard($, 'compact resend', undefined, () => update($, sentPlan, () => null))
+
+    return result
+  })
+
   // The subagent's turn.complete carries agentId; the reducer ignores it (T01 Q7).
   on('turn.complete', async ($, e, next) => {
     await guard($, 'turn.complete', undefined, () =>
@@ -1315,6 +1351,7 @@ export const register: Register = (on, options) => {
     await guard($, 'snapshot resume', undefined, async () => {
       if (!webViewer) return
       if ((await read($, snapshot)).sessionId !== (await $.session.id())) {
+        await update($, sentPlan, () => null)
         await resolveSnapshot($, await $.session.cwd(), webViewer, accentConfig)
         await seedInbox($)
       }
@@ -1325,12 +1362,11 @@ export const register: Register = (on, options) => {
       await update($, task, t => onNewPrompt(t, current, e.text))
     })
     await guard($, 'turn.start activity', undefined, () => applyActivity($, { type: 'turnStart' }))
-    // D12: the plan rides each new prompt as a user-role row the model reads (the person does not
-    // see it as typed), which also resyncs ids after a compaction.
+    // D12: the plan rides a new prompt as a user-role row the model reads (the person does not see it as
+    // typed) when it differs from what the model last received, so ids resync after a compaction.
     await guard($, 'plan context', undefined, async () => {
-      const name = (await read($, planTool)).name ?? PLAN_TOOL_FULL_NAME
-      const text = planContext(await read($, plan), name, formatForModel)
-      if (text !== undefined) await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+      const text = await planContextText($)
+      if (text !== '') await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
     })
 
     return next(e)
