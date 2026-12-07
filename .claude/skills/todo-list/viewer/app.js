@@ -63,7 +63,7 @@ import {
   specOf,
   topmostIds,
 } from '/ops.mjs'
-import { resumeCommand, sessionColor, sessionLabel, sessionLink, shortId } from '/sessions.mjs'
+import { defaultSession, listedSessions, resumeCommand, sessionColor, sessionLabel, sessionLink, shortId } from '/sessions.mjs'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const MIN_ZOOM = 0.2
@@ -227,18 +227,24 @@ const hashId = () => {
   }
 }
 
-// The session in the hash. With no hash the first one is selected and written into the hash at once,
-// so a later update never switches the chart. A hash that names nothing falls back to the first
-// without being overwritten.
+// The session in the hash. With no hash the first live one is selected and written into the hash at
+// once, so a later update never switches the chart. A hash that names nothing falls back to the first
+// live one without being overwritten. With nothing live and no hash, nothing is selected: inactive and
+// ended sessions are drawn only when the person picks one.
 const selectedSession = () => {
   const wanted = hashId()
   const found = sessions.find(session => session.sessionId === wanted)
   if (found) return found
-  const first = sessions[0]
+  const first = defaultSession(sessions)
   if (first && location.hash === '') history.replaceState(null, '', `#${encodeURIComponent(first.sessionId)}`)
 
   return first
 }
+
+// Inactive and ended sessions are hidden from the list until the person opens them with the toggle.
+// Kept for the page's life only, so every new page starts with only the live sessions.
+let showInactive = false
+const listed = () => listedSessions(sessions, showInactive, selectedSession()?.sessionId ?? '')
 
 // ---- edits: what the person changed and the server has not shown back yet
 
@@ -1830,10 +1836,11 @@ const runShortcut = (event, inField) => {
     return acted()
   }
   if (id === 'session-prev' || id === 'session-next') {
-    if (sessions.length === 0) return false
-    const at = sessions.indexOf(selectedSession())
-    const next = Math.min(sessions.length - 1, Math.max(0, at + (id === 'session-next' ? 1 : -1)))
-    if (next !== at) location.hash = encodeURIComponent(sessions[next].sessionId)
+    const { shown } = listed()
+    if (shown.length === 0) return false
+    const at = shown.indexOf(selectedSession())
+    const next = Math.min(shown.length - 1, Math.max(0, at + (id === 'session-next' ? 1 : -1)))
+    if (next !== at) location.hash = encodeURIComponent(shown[next].sessionId)
 
     return acted()
   }
@@ -2574,7 +2581,7 @@ const renderList = () => {
   const restore = key => listEl.querySelector(`[data-focus-key="${CSS.escape(key)}"]`)
   let target = restore(focusKey)
   if (!target && (focusKey === 'clear-keep' || focusKey === 'clear-yes')) target = restore('clear')
-  if (!target && focusKey.startsWith('remove:')) target = listEl.querySelector('.item')
+  if (!target && (focusKey.startsWith('remove:') || focusKey.startsWith('item:'))) target = listEl.querySelector('.item.selected') ?? listEl.querySelector('.item')
   target?.focus({ preventScroll: true })
 }
 
@@ -2592,17 +2599,27 @@ const renderListRows = () => {
   }
   const current = selectedSession()
   const now = Date.now()
+  const { shown, hidden, more } = listed()
+  if (hidden === 0) showInactive = false
+  // Clear removes every ended session, so it is offered only while all of them are listed.
   const endedCount = sessions.filter(session => session.state === 'ended').length
-  if (endedCount === 0) confirmClear = false
+  const clearable = showInactive && endedCount > 0
+  if (!clearable) confirmClear = false
+  if (!shown.some(session => session.state === 'live')) listEl.append(el('div', 'empty', 'No active sessions.'))
   let group = null
-  for (const session of sessions) {
+  let toggled = false
+  for (const session of shown) {
     const label = STATE_LABELS[session.state] ?? 'Ended'
     const ended = session.state === 'ended'
+    if (session.state !== 'live' && !toggled) {
+      toggled = true
+      if (showInactive || more > 0) listEl.append(inactiveToggle(more))
+    }
     if (label !== group) {
       group = label
       const head = el('div', 'list-head')
       head.append(el('span', '', label))
-      if (ended) head.append(...clearEndedControls(endedCount))
+      if (ended && clearable) head.append(...clearEndedControls(endedCount))
       listEl.append(head)
     }
     const { done, total } = progressOf(session)
@@ -2632,6 +2649,21 @@ const renderListRows = () => {
     }
     listEl.append(wrap)
   }
+  if (!toggled && more > 0) listEl.append(inactiveToggle(more))
+}
+
+const inactiveToggle = count => {
+  const row = el('div', 'list-head list-toggle')
+  const toggle = button(showInactive ? 'Hide inactive' : `Show ${count} inactive`, 'list-action', () => {
+    showInactive = !showInactive
+    confirmClear = false
+    renderList()
+  })
+  toggle.dataset.focusKey = 'toggle-inactive'
+  toggle.setAttribute('aria-expanded', String(showInactive))
+  row.append(toggle)
+
+  return row
 }
 
 const clearEndedControls = count => {
@@ -2744,7 +2776,10 @@ const render = () => {
   // The chain view keeps its own canvas: the plan chart is left alone while it is shown.
   if (view && chainActive(view.sessionId)) return renderChain(view)
   if (chainShown) leaveChain()
-  const json = view ? JSON.stringify(view) : null
+  // With no session to draw, the key is which empty message shows, so the first render and a switch
+  // between "no sessions" and "none active" both draw it.
+  const emptyText = sessions.length === 0 ? 'No sessions yet. Start Claude Code with the todo-list mod.' : 'No active sessions.'
+  const json = view ? JSON.stringify(view) : `empty:${emptyText}`
   const id = view ? view.sessionId : null
   if (id === drawnId && json === drawnJson) {
     if (view) {
@@ -2778,7 +2813,7 @@ const render = () => {
     selBarEl = null
     composerEl.replaceChildren()
     composerEl.hidden = true
-    chartEl.replaceChildren(el('div', 'empty', 'No sessions yet. Start Claude Code with the todo-list mod.'))
+    chartEl.replaceChildren(el('div', 'empty', emptyText))
     renderInspector()
 
     return

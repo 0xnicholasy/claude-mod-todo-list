@@ -1415,7 +1415,16 @@ select {
     display: none;
   }
 
-  .item-wrap {
+  /* The one heading the strip keeps: without it the hidden sessions could not be reached. */
+  .list-head.list-toggle {
+    display: flex;
+    flex: none;
+    align-self: center;
+    padding: 0 8px;
+  }
+
+  .item-wrap,
+  .list .empty {
     flex: none;
   }
 
@@ -1891,5 +1900,15 @@ dialog.help::backdrop {
 @media (max-width: 560px) {
   .help-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 721px) {
+  .list-head.list-toggle {
+    padding-top: 10px;
+  }
+
+  .list-head.list-toggle .list-action {
+    margin-left: -6px;
   }
 }
