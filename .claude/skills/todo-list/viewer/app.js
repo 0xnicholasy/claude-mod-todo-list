@@ -33,7 +33,7 @@ import('/bounds.mjs')
     } else if (chart !== null && views.has(chart.view.sessionId)) applyView(views.get(chart.view.sessionId))
   })
   .catch(() => {})
-import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
+import { BAR_HEIGHT, dropTargetAt, edgePath, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, planOrder, truncate, wheelAction } from '/layout.mjs'
 import {
   addAfterOp,
   addChildOp,
@@ -524,6 +524,20 @@ const applyView = view => {
   placeSelBar()
 }
 
+// The room a plan is laid out for: the canvas as fitView fills it, measured as if the inspector were
+// closed, so opening it does not re-wrap the columns and move steps under the cursor.
+const planRoom = () => {
+  const { width, height } = chartEl.getBoundingClientRect()
+  // A narrow window lays the inspector over the canvas (position: fixed) rather than beside it.
+  const beside = !inspectorEl.hidden && getComputedStyle(inspectorEl).position !== 'fixed'
+  const inspector = beside ? inspectorEl.getBoundingClientRect().width : 0
+
+  return { width: width + inspector - FIT_PADDING * 2, height: height - FIT_PADDING * 2 - (composerEl.hidden ? 0 : COMPOSER_RESERVE) }
+}
+
+// The column breaks each session's plan was last drawn with: a saved view is kept only while they hold.
+const drawnBreaks = new Map()
+
 // Scales the chart to fill the canvas with FIT_PADDING around it, never past 1x or under `floor` (FIT_MIN by default).
 const fitView = (layout, sessionId, floor = FIT_MIN) => {
   const { width, height } = chartEl.getBoundingClientRect()
@@ -1010,7 +1024,7 @@ const drawChart = view => {
 
     return
   }
-  const layout = layoutPlan(view.plan.nodes, measure)
+  const layout = layoutPlan(view.plan.nodes, measure, planRoom())
   const byId = new Map(view.plan.nodes.map(node => [node.id, node]))
   const boxes = new Map(layout.boxes.map(box => [box.id, box]))
   chart = { view, layout, byId, boxes }
@@ -1027,10 +1041,7 @@ const drawChart = view => {
   viewportEl = svg('g')
   viewportEl.append(drawFrame(view, layout))
   for (const box of layout.boxes.filter(b => b.kind === 'group')) viewportEl.append(drawGroup(box, byId.get(box.id)))
-  for (const edge of layout.edges) {
-    const d = edge.points.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x} ${y}`).join(' ')
-    viewportEl.append(svg('path', { class: 'edge', d, 'marker-end': 'url(#arrow)' }))
-  }
+  for (const edge of layout.edges) viewportEl.append(svg('path', { class: 'edge', d: edgePath(edge.points), 'marker-end': 'url(#arrow)' }))
   for (const b of layout.bars) viewportEl.append(svg('rect', { class: 'bar-node', x: b.x, y: b.y, width: b.w, height: BAR_HEIGHT, rx: 1.5 }))
   for (const box of layout.boxes.filter(b => b.kind === 'step')) {
     const node = byId.get(box.id)
@@ -1049,7 +1060,10 @@ const drawChart = view => {
   }
   svgEl.append(defs, viewportEl)
   chartEl.append(svgEl)
-  if (!views.has(view.sessionId)) fitView(layout, view.sessionId)
+  // A plan that re-wrapped into other columns is fitted again, unless the person moved the view.
+  const rewrapped = drawnBreaks.has(view.sessionId) && drawnBreaks.get(view.sessionId) !== layout.breaks && !touched.has(view.sessionId)
+  drawnBreaks.set(view.sessionId, layout.breaks)
+  if (!views.has(view.sessionId) || rewrapped) fitView(layout, view.sessionId)
   else applyView(views.get(view.sessionId))
   currentFit = floor => fitView(layout, view.sessionId, floor)
   attachInteraction(view, layout)
@@ -2081,7 +2095,7 @@ document.addEventListener('keydown', event => {
   const onCanvas = target === document.body || target === svgEl
   if (inField || modifier || event.altKey || !onCanvas) return
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    const ordered = [...chart.layout.boxes].sort((a, b) => a.y - b.y || a.x - b.x)
+    const ordered = planOrder(chart.layout).map(id => chart.boxes.get(id)).filter(box => box !== undefined)
     if (ordered.length === 0) return
     event.preventDefault()
     const at = ordered.findIndex(box => box.id === selectedId)
@@ -2866,6 +2880,7 @@ const forget = ids => {
     edits.delete(id)
     views.delete(id)
     touched.delete(id)
+    drawnBreaks.delete(id)
   }
   if (ids.has(hashId())) history.replaceState(null, '', location.pathname)
   render()
@@ -2994,6 +3009,7 @@ const setSessions = list => {
     if (!sessions.some(session => session.sessionId === id)) {
       views.delete(id)
       touched.delete(id)
+      drawnBreaks.delete(id)
     }
   }
   for (const id of [...chainData.keys(), ...chainUi.keys(), ...chainSeq.keys()]) {
@@ -3122,6 +3138,13 @@ new ResizeObserver(() => {
   }
   if (chart === null || dragging) return
   const id = chart.view.sessionId
+  // A wider or shorter canvas can fit the plan better in other columns: draw it again, not mid-edit.
+  if (editing === null && layoutPlan(chart.view.plan.nodes, measure, planRoom()).breaks !== chart.layout.breaks) {
+    drawnJson = null
+    render()
+
+    return
+  }
   // A view the person moved is kept, only pulled back inside the new canvas; not while a title is being
   // typed, since applyView closes the editor (a touch keyboard resizes the canvas as it opens).
   if (touched.has(id)) {
