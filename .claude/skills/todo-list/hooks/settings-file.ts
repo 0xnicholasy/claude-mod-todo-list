@@ -75,14 +75,27 @@ export const effectiveSettings = (options: EffectiveSettings, overlay: SettingsO
   autoOpenPane: overlay.autoOpenPane ?? options.autoOpenPane,
 })
 
-// The guards a newly read file turns off that the last read left on (or did not set). Shown as a toast,
-// so a file changed outside the page, for example by Claude's own tools, never weakens a guard silently.
-export const guardsTurnedOff = (before: SettingsOverlay, after: SettingsOverlay): string[] => {
-  const off: string[] = []
-  if (after.approval === false && before.approval !== false) off.push('approval')
-  if (after.enforce === false && before.enforce !== false) off.push('plan enforcement')
+// What a newly read file weakens compared with the last read: approval or enforcement turned off, or
+// an approval rule that lets more plans start without approval (a higher step count, or a condition
+// switched off). Shown as a toast, so a file changed outside the page, for example by Claude's own
+// tools, never weakens a guard silently. A missing rule counts as the default; 0 and 1 steps both
+// mean every plan waits.
+export const guardsWeakened = (before: SettingsOverlay, after: SettingsOverlay): string[] => {
+  const out: string[] = []
+  if (after.approval === false && before.approval !== false) out.push('turned approval off')
+  if (after.enforce === false && before.enforce !== false) out.push('turned plan enforcement off')
+  const was = before.approvalRule ?? DEFAULT_APPROVAL_RULE
+  const now = after.approvalRule ?? DEFAULT_APPROVAL_RULE
+  if (
+    Math.max(now.minSteps, 1) > Math.max(was.minSteps, 1) ||
+    (was.nested && !now.nested) ||
+    (was.parallel && !now.parallel) ||
+    (was.userSteps && !now.userSteps)
+  ) {
+    out.push('loosened the approval rule')
+  }
 
-  return off
+  return out
 }
 
-export const settingsOffText = (off: string[]): string => `todo-list: the viewer settings turned ${off.join(' and ')} off.`
+export const weakenedText = (parts: string[]): string => `todo-list: the viewer settings ${parts.join(' and ')}.`

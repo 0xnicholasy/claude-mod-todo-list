@@ -230,7 +230,7 @@ claude --plugin-dir .claude/skills/todo-list \
   --settings '{"pluginConfigs":{"todo-list":{"options":{"enforce":false}}}}'
 ```
 
-The viewer's Settings page overrides every option except `webViewer`, and adds the approval rule (see Workflow builder). Its values are kept in `settings.json` in the viewer folder and are read only while `webViewer` is on. When that file turns approval or enforcement off, a toast says so in each session it reaches.
+The viewer's Settings page overrides every option except `webViewer`, and adds the approval rule (see Workflow builder). Its values are kept in `settings.json` in the viewer folder and are read only while `webViewer` is on. When that file turns approval or enforcement off, or loosens the approval rule, a toast says so in each session it reaches.
 
 ## How it works: hooks
 

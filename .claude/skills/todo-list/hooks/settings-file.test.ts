@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { DEFAULT_APPROVAL_RULE } from './approval'
-import { effectiveSettings, guardsTurnedOff, parseSettingsFile, settingsFilePath, settingsOffText } from './settings-file'
+import { effectiveSettings, guardsWeakened, parseSettingsFile, settingsFilePath, weakenedText } from './settings-file'
 import type { EffectiveSettings } from './settings-file'
 
 const OPTIONS: EffectiveSettings = { approval: true, openBuilder: true, webViewer: true, enforce: true, approvalRule: DEFAULT_APPROVAL_RULE, autoOpenPane: false }
@@ -26,9 +26,22 @@ test('the file overlays the options and the file path sits beside the sessions f
 })
 
 test('a read that newly turns approval or enforcement off is named once, and an unchanged off is not', () => {
-  expect(guardsTurnedOff({}, { approval: false })).toEqual(['approval'])
-  expect(guardsTurnedOff({ approval: true }, { approval: false, enforce: false })).toEqual(['approval', 'plan enforcement'])
-  expect(guardsTurnedOff({ approval: false }, { approval: false })).toEqual([])
-  expect(guardsTurnedOff({ enforce: false }, {})).toEqual([])
-  expect(settingsOffText(['approval', 'plan enforcement'])).toBe('todo-list: the viewer settings turned approval and plan enforcement off.')
+  expect(guardsWeakened({}, { approval: false })).toEqual(['turned approval off'])
+  expect(guardsWeakened({ approval: true }, { approval: false, enforce: false })).toEqual(['turned approval off', 'turned plan enforcement off'])
+  expect(guardsWeakened({ approval: false }, { approval: false })).toEqual([])
+  expect(guardsWeakened({ enforce: false }, {})).toEqual([])
+  expect(weakenedText(['turned approval off', 'loosened the approval rule'])).toBe('todo-list: the viewer settings turned approval off and loosened the approval rule.')
+})
+
+test('a rule that lets more plans start without approval is named, a stricter or equal one is not', () => {
+  const rule = DEFAULT_APPROVAL_RULE
+  const loosened = ['loosened the approval rule']
+  expect(guardsWeakened({}, { approvalRule: { ...rule, minSteps: 50 } })).toEqual(loosened)
+  expect(guardsWeakened({}, { approvalRule: { ...rule, nested: false } })).toEqual(loosened)
+  expect(guardsWeakened({ approvalRule: { ...rule, minSteps: 3 } }, { approvalRule: { ...rule, minSteps: 4, userSteps: false } })).toEqual(loosened)
+  expect(guardsWeakened({}, { approvalRule: { ...rule, minSteps: 2 } })).toEqual([])
+  expect(guardsWeakened({ approvalRule: { ...rule, minSteps: 0 } }, { approvalRule: { ...rule, minSteps: 1 } })).toEqual([])
+  expect(guardsWeakened({ approvalRule: { ...rule, parallel: false } }, { approvalRule: { ...rule, parallel: false } })).toEqual([])
+  expect(guardsWeakened({ approvalRule: { ...rule, minSteps: 9 } }, {})).toEqual([])
+  expect(guardsWeakened({ approvalRule: { ...rule, minSteps: 2 } }, {})).toEqual(loosened)
 })
