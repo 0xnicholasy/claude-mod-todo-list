@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { resumeCommand, SESSION_PALETTE, sessionColor, sessionLabel, sessionLink, shortId } from './sessions.mjs'
+import {
+  defaultSession,
+  listedSessions,
+  resumeCommand,
+  SESSION_PALETTE,
+  sessionColor,
+  sessionLabel,
+  sessionLink,
+  shortId,
+} from './sessions.mjs'
 
 test('sessionColor is deterministic and a #rrggbb string', () => {
   assert.equal(sessionColor('abc123'), sessionColor('abc123'))
@@ -81,4 +90,42 @@ test('sessionLink encodes the id and never carries a login code', () => {
 
 test('resumeCommand names the session id', () => {
   assert.equal(resumeCommand('abc-123'), 'claude --resume abc-123')
+})
+
+const fleet = [
+  { sessionId: 'live-1', state: 'live' },
+  { sessionId: 'live-2', state: 'live' },
+  { sessionId: 'quiet', state: 'inactive' },
+  { sessionId: 'done', state: 'ended' },
+]
+const ids = list => list.map(session => session.sessionId)
+
+test('listedSessions hides inactive and ended sessions until asked', () => {
+  const { shown, hidden, more } = listedSessions(fleet, false, '')
+  assert.deepEqual(ids(shown), ['live-1', 'live-2'])
+  assert.equal(hidden, 2)
+  assert.equal(more, 2)
+  const all = listedSessions(fleet, true, '')
+  assert.deepEqual(ids(all.shown), ['live-1', 'live-2', 'quiet', 'done'])
+  assert.equal(all.hidden, 2)
+  assert.equal(all.more, 0)
+})
+
+test('listedSessions keeps the open session listed even when it is not live', () => {
+  const open = listedSessions(fleet, false, 'done')
+  assert.deepEqual(ids(open.shown), ['live-1', 'live-2', 'done'])
+  assert.equal(open.hidden, 2)
+  assert.equal(open.more, 1)
+})
+
+test('listedSessions with nothing live shows nothing and counts the rest', () => {
+  const quiet = fleet.filter(session => session.state !== 'live')
+  assert.deepEqual(listedSessions(quiet, false, ''), { shown: [], hidden: 2, more: 2 })
+  assert.deepEqual(listedSessions([], false, ''), { shown: [], hidden: 0, more: 0 })
+})
+
+test('defaultSession is the first live session, never an inactive or ended one', () => {
+  assert.equal(defaultSession(fleet)?.sessionId, 'live-1')
+  assert.equal(defaultSession(fleet.slice(2)), undefined)
+  assert.equal(defaultSession([]), undefined)
 })

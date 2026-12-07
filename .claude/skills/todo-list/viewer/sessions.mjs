@@ -64,3 +64,18 @@ export const sessionLabel = session => text(session?.name) || text(session?.proj
 export const sessionLink = (origin, sessionId) => `${origin}/#${encodeURIComponent(sessionId)}`
 
 export const resumeCommand = sessionId => `claude --resume ${sessionId}`
+
+// The session a page with no session in its hash opens: the first live one, so an inactive or ended
+// session is never drawn unless the person picks it.
+export const defaultSession = list => list.find(session => session.state === 'live')
+
+// The rows the list draws. Live sessions always; inactive and ended ones only when the person asked to
+// see them, or when one is the session they have open, so its row does not vanish from under them.
+// `hidden` counts every session that is not live, shown or not, so the toggle stays while any exists;
+// `more` counts the ones the toggle would add, for its label.
+export const listedSessions = (list, showInactive, openId) => {
+  const shown = list.filter(session => session.state === 'live' || showInactive || session.sessionId === openId)
+  const hidden = list.filter(session => session.state !== 'live').length
+
+  return { shown, hidden, more: list.length - shown.length }
+}
