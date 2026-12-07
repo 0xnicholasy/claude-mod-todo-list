@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import {
   ABANDON_AFTER_MS,
@@ -841,4 +843,131 @@ test('removeAbandonedSession deletes a silent never-ended session but spares one
   fs.writeFileSync(filesOf('ab1')[0], JSON.stringify(record2('ab1', { updatedAt: stale })))
   assert.equal(removeAbandonedSession(dir, 'ab1', NOW), true)
   for (const file of filesOf('ab1')) assert.equal(fs.existsSync(file), false, file)
+})
+
+// ---- focus: switch the newest open page to a session
+
+const focus = (port, body, { headers = masterHeader, ...rest } = {}) =>
+  request(port, '/api/focus', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body, ...rest })
+
+test('POST /api/focus needs the master header, no Origin and a loopback caller', async () => {
+  const { port } = running
+  const body = JSON.stringify({ session: 'a' })
+  assert.equal((await focus(port, body, { headers: {} })).status, 403)
+  assert.equal((await focus(port, body, { headers: { 'X-TLV-Master': 'wrong' } })).status, 403)
+  assert.equal((await focus(port, body, { headers: {}, cookie: COOKIE })).status, 403)
+  assert.equal((await focus(port, body, { headers: { ...masterHeader, Origin: `http://127.0.0.1:${port}` } })).status, 403)
+  assert.equal((await focus(port, body, { host: 'evil.example' })).status, 403)
+  assert.equal((await request(port, '/api/focus', { method: 'GET', headers: masterHeader })).status, 404)
+  assert.equal((await focus(port, body)).status, 200)
+})
+
+test('POST /api/focus refuses a body that is not {"session": <valid id>}', async () => {
+  for (const bad of ['', 'not json', '[]', '{}', '{"session":5}', '{"session":""}', '{"session":"a/b"}', '{"session":"a b"}', `{"session":"${'x'.repeat(129)}"}`]) {
+    assert.equal((await focus(running.port, bad)).status, 400, bad)
+  }
+  assert.equal((await focus(running.port, JSON.stringify({ session: 'x'.repeat(128) }))).status, 200)
+})
+
+// A page that confirms every focus event it gets, as app.js does.
+const confirming = async (port, cookie = COOKIE, csrf = CSRF) => {
+  const page = await listen(port, cookie)
+  let acked = 0
+  const timer = setInterval(async () => {
+    const nonces = [...page.text().matchAll(/event: focus\ndata: (\{[^\n]*\})/g)].map(m => JSON.parse(m[1]).nonce)
+    for (const nonce of nonces.slice(acked)) {
+      acked += 1
+      await postTo(port, '/api/focus-ack', { cookie, csrf, body: JSON.stringify({ nonce }) })
+    }
+  }, 20)
+
+  return { ...page, stop: () => (clearInterval(timer), page.stop()) }
+}
+
+test('focus goes to the newest page and answers pages 1 once that page confirms it', async () => {
+  const none = JSON.parse((await focus(running.port, '{"session":"a"}')).body)
+  assert.deepEqual(none, { pages: 0 })
+  const older = await confirming(running.port)
+  await sleep(50)
+  const newer = await confirming(running.port)
+  await sleep(50)
+  const answer = JSON.parse((await focus(running.port, '{"session":"sess-9_x"}')).body)
+  assert.deepEqual(answer, { pages: 1 })
+  older.stop()
+  newer.stop()
+  assert.match(newer.text(), /event: focus\ndata: \{"session":"sess-9_x","nonce":"[A-Za-z0-9_-]{16,64}"\}\n\n/)
+  assert.ok(!older.text().includes('event: focus'))
+})
+
+test('a page that never confirms is skipped for the next newest, and with none confirming pages is 0', async () => {
+  const live = await confirming(running.port)
+  await sleep(50)
+  const frozen = await listen(running.port)
+  await sleep(50)
+  const answer = JSON.parse((await focus(running.port, '{"session":"b"}')).body)
+  assert.deepEqual(answer, { pages: 1 })
+  assert.ok(frozen.text().includes('event: focus'))
+  assert.ok(live.text().includes('event: focus'))
+  live.stop()
+  await sleep(50)
+  assert.deepEqual(JSON.parse((await focus(running.port, '{"session":"c"}')).body), { pages: 0 })
+  frozen.stop()
+})
+
+test('POST /api/focus-ack takes the write checks and refuses a bad or unknown nonce', async () => {
+  const { port } = running
+  const body = JSON.stringify({ nonce: 'a'.repeat(22) })
+  assert.equal((await postTo(port, '/api/focus-ack', { cookie: '', body })).status, 401)
+  assert.equal((await postTo(port, '/api/focus-ack', { origin: 'http://evil.example', body })).status, 403)
+  assert.equal((await postTo(port, '/api/focus-ack', { csrf: 'wrong', body })).status, 403)
+  assert.equal((await postTo(port, '/api/focus-ack', { body: '{"nonce":"short"}' })).status, 400)
+  assert.equal((await postTo(port, '/api/focus-ack', { body })).status, 404)
+  assert.equal((await request(port, '/api/focus-ack')).status, 405)
+})
+
+test('/icon.svg is served as an SVG without the login cookie, and the page and locked page link it', async () => {
+  const icon = await request(running.port, '/icon.svg')
+  assert.equal(icon.status, 200)
+  assert.equal(icon.headers['content-type'], 'image/svg+xml')
+  assert.match(icon.body, /^<svg /)
+  assert.match(SECURITY_HEADERS['Content-Security-Policy'], /img-src 'self'/)
+  const locked = await request(running.port, '/')
+  assert.match(locked.body, /<link rel="icon" href="\/icon\.svg" type="image\/svg\+xml">/)
+  assert.match(fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8'), /<link rel="icon" href="\/icon\.svg" type="image\/svg\+xml" \/>/)
+})
+
+test('ensure with a session to focus switches an open page and mints no code; with no page it returns a login code', async () => {
+  const folder = temp('todo-ensure-focus-')
+  const { sessions, server } = await startFor(folder)
+  writeInfo(sessions, { port: server.port, pid: process.pid, version: VERSION, master: MASTER, dirHash: dirHashOf(sessions) })
+  const lonely = await ensure(sessions, { defaultPort: 0, focus: 'sess-1' })
+  assert.equal(lonely.port, server.port)
+  assert.match(lonely.code, /^[A-Za-z0-9_-]{20,128}$/)
+  assert.equal(lonely.focused, undefined)
+  const cookie = await loginCookie(server.port)
+  const page = await confirming(server.port, cookie, server.csrf)
+  const found = await ensure(sessions, { defaultPort: 0, focus: 'sess-1' })
+  assert.deepEqual(found, { port: server.port, focused: true })
+  await until(() => page.text().includes('event: focus'))
+  assert.ok(page.text().includes('"session":"sess-1"'))
+  const plain = await ensure(sessions, { defaultPort: 0 })
+  assert.match(plain.code, /^[A-Za-z0-9_-]{20,128}$/)
+  page.stop()
+  await server.close()
+  fs.rmSync(folder, { recursive: true, force: true })
+})
+
+test('ensure --focus prints {"focused":true,"port":N} and no url when a page took it, and the old url output without --focus', async () => {
+  const folder = temp('todo-ensure-cli-')
+  const { sessions, server } = await startFor(folder)
+  writeInfo(sessions, { port: server.port, pid: process.pid, version: VERSION, master: MASTER, dirHash: dirHashOf(sessions) })
+  const script = fileURLToPath(new URL('./server.mjs', import.meta.url))
+  const run = args => new Promise(resolve => execFile(process.execPath, [script, '--ensure', '--dir', sessions, ...args], { env: { ...process.env, TODO_LIST_VIEWER_PORT: '0' } }, (_e, stdout) => resolve(stdout)))
+  const page = await confirming(server.port, await loginCookie(server.port), server.csrf)
+  assert.deepEqual(JSON.parse(await run(['--focus', 'sess-2'])), { focused: true, port: server.port })
+  assert.match(JSON.parse(await run([])).url, /^http:\/\/127\.0\.0\.1:\d+\/\?c=/)
+  assert.deepEqual(Object.keys(JSON.parse(await run(['--focus', 'bad id']))), ['url'])
+  page.stop()
+  await server.close()
+  fs.rmSync(folder, { recursive: true, force: true })
 })

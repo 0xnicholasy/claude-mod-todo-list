@@ -2693,9 +2693,9 @@ const clearEndedControls = count => {
 }
 
 // A POST the server guards with the login cookie, Origin and the CSRF token; retried once with a fresh token.
-const postAction = async path => {
+const postAction = async (path, body = {}) => {
   const attempt = async force =>
-    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TLV-CSRF': await csrf(force) }, body: '{}' })
+    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TLV-CSRF': await csrf(force) }, body: JSON.stringify(body) })
   let response = await attempt(false)
   if (response.status === 403) response = await attempt(true)
   const reply = await response.json().catch(() => ({}))
@@ -2854,8 +2854,53 @@ const setSessions = list => {
   render()
 }
 
+// A page cannot raise its own tab or window, so while it is not the focused window (a background tab,
+// or a browser window behind the terminal) it flashes its title until the person looks at it.
+let flashTimer = null
+const flashTitle = () => {
+  if (flashTimer !== null || document.hasFocus()) return
+  const normal = document.title
+  let alt = false
+  const stop = () => {
+    clearInterval(flashTimer)
+    flashTimer = null
+    document.title = normal
+    document.removeEventListener('visibilitychange', onShown)
+    window.removeEventListener('focus', onShown)
+  }
+  const onShown = () => {
+    if (!document.hidden && document.hasFocus()) stop()
+  }
+  flashTimer = setInterval(() => {
+    alt = !alt
+    document.title = alt ? 'Plan ready' : normal
+  }, 1000)
+  document.addEventListener('visibilitychange', onShown)
+  window.addEventListener('focus', onShown)
+}
+
+// `ensure --focus` switched this page to a session. The list shows the open session even when the
+// inactive ones are hidden, so selecting it through the hash is enough.
+// The event's nonce is sent back so the server knows a live page took it; without that confirmation
+// the plugin opens a new tab instead.
+const focusSession = (id, nonce) => {
+  if (typeof id !== 'string' || id === '') return
+  location.hash = encodeURIComponent(id)
+  window.focus()
+  flashTitle()
+  if (typeof nonce === 'string') postAction('/api/focus-ack', { nonce }).catch(() => undefined)
+}
+
 const connect = () => {
   const source = new EventSource('/events')
+  source.addEventListener('focus', event => {
+    try {
+      const data = JSON.parse(event.data)
+      focusSession(data.session, data.nonce)
+    } catch {
+      // A malformed event is ignored.
+    }
+  })
   source.addEventListener('sessions', event => {
     try {
       setSessions(JSON.parse(event.data))

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { ActivityState, Plan } from '../types'
 import { emptyActivity } from './activity'
-import { accentHex, browserOpener, DEFAULT_ACCENT_HEX, MAX_NODES, MAX_TEXT, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
+import { accentHex, browserOpener, DEFAULT_ACCENT_HEX, MAX_NODES, MAX_TEXT, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 
 const plan: Plan = {
@@ -123,6 +123,18 @@ test('viewerUrl accepts only the loopback address with a token from the last std
   expect(viewerUrl(`{"url":"http://127.0.0.1:47390/?c=${TOKEN}&x=1"}`)).toBeUndefined()
   expect(viewerUrl(`{"url":"http://127.0.0.1:47390/?c=${TOKEN}&x=1"}`)).toBeUndefined()
   expect(viewerUrl('not json')).toBeUndefined()
+})
+
+test('viewerAnswer reads a login url or a focused answer from the last stdout line and nothing else', async () => {
+  const url = `http://127.0.0.1:47390/?c=${TOKEN}`
+  expect(viewerAnswer(`{"url":"${url}"}`)).toEqual({ url })
+  expect(viewerAnswer('noise\n{"focused":true,"port":47390}\n')).toEqual({ focused: true, port: 47390 })
+  expect(viewerAnswer('{"focused":false,"port":47390}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true,"port":"47390"}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true,"port":70000}')).toBeUndefined()
+  expect(viewerAnswer('{"url":"http://evil.example/?c=abc"}')).toBeUndefined()
+  expect(viewerAnswer('not json')).toBeUndefined()
 })
 
 test('browserOpener picks open on macOS, xdg-open on Linux, and nothing elsewhere', async () => {

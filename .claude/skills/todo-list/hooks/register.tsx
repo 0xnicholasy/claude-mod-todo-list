@@ -27,11 +27,12 @@ import {
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
 import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
-import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
+import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer } from './snapshot'
+import type { ViewerAnswer } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
 import { APPROVE_SUGGESTION, approvesOnEnter, ARGUMENT_HINT, isPlainSubmit, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
-import { COPIED_TEXT, copyFailedText, COPY_COMMAND, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_COMMAND, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
+import { APPROVE_ENTER, APPROVE_HOTKEY, APPROVE_LABEL, COPIED_TEXT, copyFailedText, COPY_COMMAND, COPY_HOTKEY, COPY_LABEL, FOCUSED_TEXT, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_COMMAND, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
 // D4: the registered name is `mcp__<plugin>__<name>`, confirmed by the T01 spike (Q1).
@@ -323,20 +324,20 @@ async function endSnapshot($: EngineInterface): Promise<void> {
 
 // Starts the viewer server if it is not running and returns its address, or the reason it could not.
 // `node` first, `bun` when node cannot start; a server that starts and fails is reported, not retried.
-async function ensureViewer($: EngineInterface, dir: string): Promise<{ url: string } | { error: string }> {
+async function ensureViewer($: EngineInterface, dir: string, focus?: string): Promise<ViewerAnswer | { error: string }> {
   const script = `${$.plugin.root}/viewer/server.mjs`
   for (const runtime of ['node', 'bun']) {
     let result: { exitCode: number; stdout: string; stderr: string }
     try {
-      result = await $.process.run([runtime, script, '--ensure', '--dir', dir], { timeoutMs: VIEWER_TIMEOUT_MS })
+      result = await $.process.run([runtime, script, '--ensure', '--dir', dir, ...(focus === undefined ? [] : ['--focus', focus])], { timeoutMs: VIEWER_TIMEOUT_MS })
     } catch (error) {
       // The run rejects when the command cannot start (not installed) and when it overran the timeout.
       // Only the first falls through to the next runtime.
       if (/time(d)? ?out/i.test(String(error))) return { error: `The viewer did not start within ${VIEWER_TIMEOUT_MS / 1000} seconds.` }
       continue
     }
-    const url = viewerUrl(result.stdout)
-    if (result.exitCode === 0 && url !== undefined) return { url }
+    const answer = viewerAnswer(result.stdout)
+    if (result.exitCode === 0 && answer !== undefined) return answer
     const reason = clean(result.stderr).slice(0, 200)
 
     return { error: `The viewer did not start${reason === '' ? '' : `: ${reason}`}` }
@@ -346,13 +347,16 @@ async function ensureViewer($: EngineInterface, dir: string): Promise<{ url: str
 }
 
 // ensureViewer for the session's snapshot folder, and the port it answered with is kept for the pane.
-async function startViewer($: EngineInterface): Promise<{ url: string } | { error: string }> {
-  const known = (await read($, snapshot)).dir
+// With `focus`, a viewer page that is already open is switched to this session instead (the answer is
+// then { focused: true } and carries no login link).
+async function startViewer($: EngineInterface, focus = false): Promise<ViewerAnswer | { error: string }> {
+  const snap = await read($, snapshot)
+  const known = snap.dir
   const dir = known ?? snapshotDir(await envOf($, 'CLAUDE_CONFIG_DIR'), await envOf($, 'HOME'))
   if (dir === undefined) return { error: 'Could not find the home directory for the viewer.' }
-  const started = await ensureViewer($, dir)
+  const started = await ensureViewer($, dir, focus && snap.sessionId !== null ? snap.sessionId : undefined)
   // Every ensure answers with the live port; one that failed leaves no known viewer to draw.
-  const port = 'url' in started ? portOf(started.url) : undefined
+  const port = 'url' in started ? portOf(started.url) : 'focused' in started ? started.port : undefined
   await update($, viewerAddress, cur => (port === undefined ? null : cur?.port === port ? cur : { port }))
 
   return started
@@ -360,10 +364,11 @@ async function startViewer($: EngineInterface): Promise<{ url: string } | { erro
 
 // Starts the viewer and opens it in the default browser. `url` is set when the server is up, and
 // `opened` when the browser opener also succeeded.
-async function launchViewer($: EngineInterface, enabled: boolean): Promise<{ text: string; url?: string; opened: boolean }> {
+async function launchViewer($: EngineInterface, enabled: boolean): Promise<{ text: string; url?: string; opened: boolean; focused?: boolean }> {
   if (!enabled) return { text: 'The web viewer is off. Turn on the webViewer option to use /todo web.', opened: false }
-  const started = await startViewer($)
+  const started = await startViewer($, true)
   if ('error' in started) return { text: started.error, opened: false }
+  if ('focused' in started) return { text: FOCUSED_TEXT, opened: true, focused: true }
   const opener = browserOpener((await $.process.run(['uname', '-s'], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined))?.stdout ?? '')
   if (opener === undefined) return { text: `Plan viewer: ${started.url} (open it in your browser)`, url: started.url, opened: false }
   const ran = await $.process.run([opener, started.url], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
@@ -381,6 +386,7 @@ async function launchViewer($: EngineInterface, enabled: boolean): Promise<{ tex
 // a toast is seen by whoever looks at the terminal, and the code in it would be live for 2 minutes.
 async function pressOpen($: EngineInterface): Promise<void> {
   const out = await launchViewer($, (await read($, settings)).webViewer)
+  if (out.focused === true) return void $.ui.toast(out.text)
   if (out.opened) return
   $.ui.toast(out.url === undefined ? out.text : NOT_OPENED_TEXT)
 }
@@ -389,6 +395,7 @@ async function pressOpen($: EngineInterface): Promise<void> {
 async function pressCopy($: EngineInterface, surface: RenderSurface): Promise<void> {
   const started = await startViewer($)
   if ('error' in started) return void $.ui.toast(started.error)
+  if (!('url' in started)) return
   const copied = await $.ui.copy({ text: started.url, surface })
   $.ui.toast(copied.isCopied ? COPIED_TEXT : copyFailedText(copied.reason))
 }
@@ -403,6 +410,7 @@ async function copyViewerLink($: EngineInterface, enabled: boolean): Promise<str
   if (!enabled) return 'The web viewer is off. Turn on the webViewer option to use /todo copy.'
   const started = await startViewer($)
   if ('error' in started) return started.error
+  if (!('url' in started)) return NOT_OPENED_TEXT
   const copied = await $.ui.copy({ text: started.url, surface: 'terminal' })
 
   return copied.isCopied ? COPIED_TEXT : copyFailedText(copied.reason)
@@ -448,7 +456,8 @@ async function openPane($: EngineInterface, resize = false): Promise<void> {
   const [p, a] = await Promise.all([read($, plan), read($, activity)])
   // The width is the one asked for below; the footer is not drawn in a subagent view, which this pane never is.
   // A pane opens without the keyboard, so it is sized for the unfocused footer, the wider of the two.
-  const footerRows = footerRowsFor({ webViewer: (await read($, settings)).webViewer, agentView: false, port: null, width: PANE_COLUMNS, bodyRows: 0, focused: false })
+  const view = await approvalView($)
+  const footerRows = footerRowsFor({ webViewer: (await read($, settings)).webViewer, pending: view.pending && !view.empty, agentView: false, port: null, width: PANE_COLUMNS, bodyRows: 0, focused: false })
   const rows = paneRows(p, a, footerRows)
   if (resize && (await $.ui.panes()).some(pane => pane.id === PANE)) await $.ui.close({ id: PANE })
   await $.ui.open({ id: PANE, title: 'Plan', rows, columns: PANE_COLUMNS })
@@ -770,6 +779,11 @@ async function maybeOpenBuilder($: EngineInterface): Promise<void> {
   })
   if (!won) return
   const out = await launchViewer($, cfg.webViewer)
+  if (out.focused === true) {
+    safeToast($, 'Plan ready for your review in your open viewer tab.')
+
+    return
+  }
   if (out.url === undefined) {
     await update($, builderOpened, () => false)
     safeToast($, out.text)
@@ -1520,7 +1534,17 @@ export const register: Register = (on, options) => {
         const copyPress = (press: { surface: RenderSurface }): void =>
           void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))
         const address = await read($, viewerAddress)
-        const footer = footerModel({ webViewer, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows, focused })
+        const view = await approvalView($)
+        const pending = view.pending && !view.empty
+        // The press re-checks that the plan still waits, as the Enter hook does: a footer drawn before
+        // approval was turned off, or before the plan was approved elsewhere, must not approve.
+        const approvePress = (): void =>
+          void guard($, 'pane approve', undefined, async () => {
+            const view = await approvalView($)
+            if (!view.pending || view.empty) return void safeToast($, 'No plan is waiting for approval.')
+            safeToast($, await approveFromTerminal($))
+          })
+        const footer = footerModel({ webViewer, pending, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows, focused })
         // The footer's row comes out of the tree's budget, never out of the current step.
         const footerRows = footer === null ? 0 : FOOTER_ROWS
         const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
@@ -1563,16 +1587,26 @@ export const register: Register = (on, options) => {
             {footer !== null && (
               // footerModel sized these parts to the width, so the row never wraps.
               <Box key="viewer-footer">
-                <Text dimColor>{WEB_PREFIX}</Text>
-                {footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
-                {focused ? (
+                {footer.approve &&
+                  (focused ? (
+                    <Button key="viewer-approve" hotkey={APPROVE_HOTKEY} plain label={APPROVE_LABEL} onPress={approvePress} />
+                  ) : (
+                    <Button key="viewer-approve" plain label={APPROVE_LABEL} onPress={approvePress}>
+                      <Text color={accent}>{APPROVE_ENTER}</Text>
+                      <Text>{`: ${APPROVE_LABEL}`}</Text>
+                    </Button>
+                  ))}
+                {footer.approve && footer.web && <Text>{GAP}</Text>}
+                {footer.web && <Text dimColor>{WEB_PREFIX}</Text>}
+                {footer.web && footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
+                {footer.web && (focused ? (
                   <Button key="viewer-open" hotkey={OPEN_HOTKEY} plain label={OPEN_LABEL} onPress={openPress} />
                 ) : (
                   <Button key="viewer-open" plain label={OPEN_LABEL} onPress={openPress}>
                     <Text color={accent}>{OPEN_COMMAND}</Text>
                     <Text>{`: ${OPEN_LABEL}`}</Text>
                   </Button>
-                )}
+                ))}
                 {footer.showCopy && <Text>{GAP}</Text>}
                 {footer.showCopy &&
                   (focused ? (
