@@ -18,7 +18,7 @@ Todo List is a Claude Code plugin that shows Claude's task plan as a live flowch
 ## Features
 
 - Plan tree tool. Claude writes a tree (up to 3 levels, 60 nodes) through `mcp__todo-list__plan`. Steps that do not conflict can be grouped as parallel.
-- Web viewer. `/todo web` opens a local page with each live session's plan as a flowchart: groups, parallel branches with fork and join bars, and live status. It updates as the plan changes, reuses the tab you already have open, and lists only live sessions until you ask for the rest.
+- Web viewer. `/todo web` opens a local page with each live session's plan as a flowchart: groups, parallel branches with fork and join bars, and live status. On a wide window a long plan wraps into side-by-side columns, read top to bottom, with a bent connector from the foot of one column to the head of the next; a plan that fits at full size, or a narrow window, stays one column. It updates as the plan changes, reuses the tab you already have open, and lists only live sessions until you ask for the rest.
 - Workflow builder. Edit the plan on the canvas, give steps to yourself or Claude, and approve it. Big plans wait for your approval before Claude changes anything; small ones start at once. Where that line sits is yours to set on the viewer's Settings page.
 - Chain view. For a feature planned with `/ultraplan`, the web viewer draws its whole todo chain from `docs/<slug>/TODO.md`: every todo, its dependencies, its status and PR, and which session is working on which todo.
 - Pane and status line. Both draw the tree with per-node status and a progress bar. The pane opens when you run `/todo`, and its footer has Approve, Open (the web viewer) and Copy link (a login link) buttons.

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dropTargetAt, layoutPlan, MAX_BOX_WIDTH, ownerLabelOf, wheelAction, wrapText } from './layout.mjs'
+import { dropTargetAt, edgePath, layoutPlan, MAX_BOX_WIDTH, ownerLabelOf, planOrder, wheelAction, wrapText } from './layout.mjs'
 
 const measure = text => text.length * 7
 const node = (id, parentId, title, extra = {}) => ({ id, parentId, title, status: 'pending', ...extra })
 const box = (layout, id) => layout.boxes.find(b => b.id === id)
 
 test('an empty plan gives an empty layout', () => {
-  assert.deepEqual(layoutPlan([], measure), { width: 0, height: 0, boxes: [], edges: [], bars: [], gaps: [], kids: {} })
+  assert.deepEqual(layoutPlan([], measure), { width: 0, height: 0, boxes: [], edges: [], bars: [], gaps: [], kids: {}, breaks: '' })
 })
 
 test('roots run top to bottom in plan order, joined by an edge each', () => {
@@ -142,4 +142,97 @@ test('a sideways wheel pans the canvas, a vertical wheel or a pinch zooms', () =
   const pinch = wheel({ deltaX: 5, deltaY: -10, ctrlKey: true })
   assert.equal(pinch.kind, 'zoom')
   assert.ok(pinch.factor > 1)
+})
+
+// The plan in the reported screenshot: four steps (one the user's), a five-step group and a three-step group.
+const longPlan = () => [
+  node('1', null, 'Read current structure'),
+  node('2', null, 'Research top creators production and structure'),
+  node('3', null, 'Write proposal'),
+  node('4', null, 'Get approval before editing config and playbook', { owner: 'user' }),
+  node('5', null, 'Apply approved items'),
+  ...['a', 'b', 'c', 'd', 'e'].map(k => node(`5${k}`, '5', `Edit item ${k} with a title long enough to wrap onto two lines`)),
+  node('6', null, 'Remake under the new structure'),
+  ...['a', 'b', 'c'].map(k => node(`6${k}`, '6', `Remake step ${k}`)),
+]
+const DESKTOP = { width: 1200, height: 760 }
+const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+const stepsOf = layout => layout.boxes.filter(b => b.kind === 'step')
+
+test('a long plan wraps into columns on a wide canvas and fits it better than one column', () => {
+  const single = layoutPlan(longPlan(), measure)
+  const wrapped = layoutPlan(longPlan(), measure, DESKTOP)
+  assert.equal(single.breaks, '')
+  assert.notEqual(wrapped.breaks, '')
+  const fit = layout => Math.min(1, DESKTOP.width / layout.width, DESKTOP.height / layout.height)
+  assert.ok(fit(wrapped) > fit(single))
+  assert.ok(wrapped.width > single.width && wrapped.height < single.height)
+  const steps = stepsOf(wrapped)
+  for (let i = 0; i < steps.length; i += 1) for (let j = i + 1; j < steps.length; j += 1) assert.ok(!overlaps(steps[i], steps[j]), `${steps[i].id} overlaps ${steps[j].id}`)
+  for (const b of wrapped.boxes) assert.ok(b.x >= 0 && b.y >= 0 && b.x + b.w <= wrapped.width && b.y + b.h <= wrapped.height)
+  assert.equal(new Set(['1', '2', '3', '4'].map(id => box(wrapped, id).w)).size, 1, 'steps of one column share a width')
+  const group = box(wrapped, '5')
+  for (const k of ['a', 'b', 'c', 'd', 'e']) {
+    const child = box(wrapped, `5${k}`)
+    assert.ok(child.x >= group.x && child.y >= group.y && child.x + child.w <= group.x + group.w && child.y + child.h <= group.y + group.h)
+  }
+})
+
+test('the connector between two columns is axis-aligned, misses every step and ends straight down into the next', () => {
+  const layout = layoutPlan(longPlan(), measure, DESKTOP)
+  const bent = layout.edges.filter(edge => edge.points.length > 2)
+  assert.ok(bent.length > 0)
+  for (const edge of bent) {
+    edge.points.slice(1).forEach(([x, y], at) => {
+      const [px, py] = edge.points[at]
+      assert.ok(x === px || y === py, 'segment is not axis-aligned')
+    })
+    const target = box(layout, edge.to)
+    const [[lx, ly], [ex, ey]] = edge.points.slice(-2)
+    assert.equal(ex, lx)
+    assert.equal(ey, target.y)
+    assert.ok(ey - ly >= 10)
+    const middle = edge.points.slice(1, -1)
+    for (let at = 1; at < middle.length; at += 1) {
+      const [ax, ay] = middle[at - 1]
+      const [bx, by] = middle[at]
+      const seg = { x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(bx - ax) || 0.1, h: Math.abs(by - ay) || 0.1 }
+      for (const step of stepsOf(layout)) assert.ok(!overlaps(seg, step), `edge ${edge.from}>${edge.to} crosses ${step.id}`)
+    }
+  }
+})
+
+test('a plan that fits at full size, or a narrow canvas, stays one column', () => {
+  const short = [node('1', null, 'One'), node('2', null, 'Two'), node('3', null, 'Three'), node('4', null, 'Four'), node('5', null, 'Five')]
+  assert.equal(layoutPlan(short, measure, DESKTOP).breaks, '')
+  assert.equal(layoutPlan(longPlan(), measure, { width: 330, height: 780 }).breaks, '')
+})
+
+test('a step that starts or blocks does not move the column breaks', () => {
+  const before = layoutPlan(longPlan(), measure, DESKTOP)
+  const nodes = longPlan().map(n => (n.id === '2' ? { ...n, status: 'in_progress', activeForm: 'Researching the top creators and how they structure their videos' } : n))
+  const after = layoutPlan(nodes, measure, DESKTOP)
+  assert.equal(after.breaks, before.breaks)
+  assert.ok(box(after, '2').h > box(before, '2').h)
+})
+
+test('the slot at a column break is reachable from under one column and over the next', () => {
+  const nodes = longPlan()
+  const layout = layoutPlan(nodes, measure, DESKTOP)
+  const edge = layout.edges.find(e => e.points.length > 2)
+  const from = box(layout, edge.from)
+  const to = box(layout, edge.to)
+  const parent = nodes.find(n => n.id === edge.to).parentId
+  const index = layout.kids[parent ?? ''].indexOf(edge.to)
+  const under = dropTargetAt(layout, nodes, '\u0000none', from.x + from.w / 2, from.y + from.h + 10)
+  const over = dropTargetAt(layout, nodes, '\u0000none', to.x + to.w / 2, to.y - 10)
+  assert.deepEqual([under.parentId, under.slot], [parent, index])
+  assert.deepEqual([over.parentId, over.slot], [parent, index])
+})
+
+test('plan order walks groups before their children, and an edge path rounds its bends', () => {
+  assert.deepEqual(planOrder(layoutPlan(longPlan(), measure, DESKTOP)), ['1', '2', '3', '4', '5', '5a', '5b', '5c', '5d', '5e', '6', '6a', '6b', '6c'])
+  assert.equal(edgePath([[0, 0], [0, 40]]), 'M0 0 L0 40')
+  assert.equal(edgePath([[0, 0], [0, 40], [40, 40]]), 'M0 0 L0 30 Q0 40 10 40 L40 40')
+  assert.equal(edgePath([[0, 0], [0, 6], [40, 6]]), 'M0 0 L0 3 Q0 6 3 6 L40 6')
 })
