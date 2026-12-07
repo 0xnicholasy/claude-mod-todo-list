@@ -67,6 +67,14 @@ Claude creates the plan on its own: the plugin adds one instruction to the syste
 | `/todo on` | Turn plan enforcement back on. |
 | `/todo color <name\|#hex\|reset>` | Set the accent color, saved for every session. `reset` returns to the `accentColor` option. |
 
+Short forms: `/todo a` (also `y`, `yes`, `ok`) approves, `/todo w` opens the viewer, and `colour` works for `color`. `clear`, `off` and `approval off` have no short form, so a slip cannot drop the plan or a guard.
+
+You rarely need to type the approve command at all:
+
+- While a plan waits for you, the prompt box shows `/todo approve` as its dim suggestion after Claude's turn. Press Tab, then Enter.
+- Press `ctrl+x a` at the prompt to approve without typing anything. A toast shows the result.
+- Type `/todo ` and a letter to get completions for the subcommands and their values (`approval on|off`, color names, `reset`). While a plan waits, typing `/to` also offers the whole `/todo approve` line.
+
 The pane opens only when you run `/todo`. Turn on the `autoOpenPane` option to have it open at session start on an interactive terminal 110 columns or wider; on a narrower terminal the host holds an unasked pane undrawn, so it opens on your first prompt instead (once per session, so a pane you close stays closed). The status line shows a short form, for example `Plan 3/7 · Escaping quotes and commas · Running Bash`.
 
 ### Web viewer
@@ -208,15 +216,17 @@ A color saved with `/todo color` takes precedence over `accentColor`. The `claud
 
 ## How it works: hooks
 
-The plugin registers 22 hooks in `.claude/skills/todo-list/hooks/register.tsx`. Two of them decide anything: the catch-all `tool.call` hook (the gate) and the `tool.call` hook for the plan tool (it answers calls to that one tool). Hooks pass the host's event or result through unchanged except where the last column says otherwise. A hook that throws is caught and logged to the debug log, and the call proceeds as if the plugin were not there.
+The plugin registers 27 hooks in `.claude/skills/todo-list/hooks/register.tsx`. Two of them decide anything: the catch-all `tool.call` hook (the gate) and the `tool.call` hook for the plan tool (it answers calls to that one tool). Hooks pass the host's event or result through unchanged except where the last column says otherwise. A hook that throws is caught and logged to the debug log, and the call proceeds as if the plugin were not there.
 
 <details>
-<summary>All 22 hooks</summary>
+<summary>All 27 hooks</summary>
 
 | Hook | What it does | What it decides, and when | What it changes |
 |---|---|---|---|
 | `session.start` | Loads the saved accent color, registers the plan tool and the `/todo` command, writes the first session snapshot, and when `autoOpenPane` is on and the terminal is interactive, arms the first-prompt pane open and opens the pane. | Nothing. | Registers the plan tool and `/todo`; opens the pane; invalidates the cached `tool.describe` answer. |
 | `command.run` (`todo`) | Runs `/todo` and its subcommands. | Which subcommand to run, from the typed arguments. | Opens or resizes the pane, clears the plan, flips the session enforcement switch, writes or deletes the saved accent color. |
+| `classic.SessionStart` | Records the session title for the web viewer. | Nothing. Observe-only. | Passes the event on unchanged. |
+| `classic.UserPromptSubmit` | Records the session title for the web viewer when it changes. | Nothing. Observe-only. | Passes the event on unchanged. |
 | `tool.describe` | For the plan tool only, marks it as not deferred so the model sees it on the first turn. | Nothing; other tools pass through. | Sets `isDeferred: false` on the plan tool's description. |
 | `classic.PermissionRequest` | Records "waiting for permission" for the tool. | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
 | `classic.PermissionDenied` | Ends the denied call's activity and clears the permission label. | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
@@ -227,7 +237,7 @@ The plugin registers 22 hooks in `.claude/skills/todo-list/hooks/register.tsx`. 
 | `classic.PreCompact` | Marks "Compacting" for the main session when a compaction starts. A subagent's compaction is ignored. | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
 | `classic.PostCompact` | Clears "Compacting" when the compaction ends. A subagent's compaction is ignored. | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
 | `session.compact` | Forgets which plan the model last received, so the next turn resends it. A subagent's compaction, a `precompute` and a skipped compaction are ignored. | Nothing. Observe-only. | Passes the event and its result on unchanged. |
-| `turn.complete` | Records how the turn ended (answer, interrupted, error). | Nothing. Observe-only. | Passes the event on unchanged. Updates activity. |
+| `turn.complete` | Records how the turn ended (answer, interrupted, error). When the main turn ends with a plan waiting for approval, proposes `/todo approve` as the prompt box's dim suggestion. | Nothing. | Passes the event on unchanged. Updates activity; may set the prompt suggestion. |
 | `session.end` | On `/clear`, resets the activity state. | Nothing. Observe-only. | Passes the event on unchanged. |
 | `tool.call` (catch-all) | For a main-loop call other than the plan tool, runs the gate, then records "Running <tool>" (or "Waiting for your answer" for `AskUserQuestion`). Subagent calls and plan tool calls pass through. | Denies a state-changing main-loop tool (see Enforcement for the list) when the task has no plan and enforcement is on. Allows everything else. Fails open: guard failure, plan tool not registered or not offered, enforcement off, or 3 denies in the turn. | A denied call returns a fixed deny message instead of running. For all other calls the event goes on unchanged. Updates activity. |
 | `tool.call` (`mcp__todo-list__plan`) | Answers every call to the plan tool: applies the op to the plan and returns the plan text, or an `Error:` text for a bad op. | Why the mod needs this hook: the API serves a plugin's own registered tool only from a `tool.call` hook, and no other hook or the core serves it. What it decides: nothing is refused; it always answers calls to this one tool. When: on every call to `mcp__todo-list__plan`. A subagent's call gets an error text and changes nothing. | Returns the plan text as the tool result and updates the plan and the status line. Never calls `next`. |
@@ -237,8 +247,11 @@ The plugin registers 22 hooks in `.claude/skills/todo-list/hooks/register.tsx`. 
 | `prompt.submit` | On the first prompt of a session, opens the pane if it is not placed. | Nothing. | Passes the event on unchanged. May open the pane. |
 | `turn.start` | Reloads the saved accent color after a `/clear`, resets the per-turn deny count, records "Working", and sends the current plan to the model when it changed. | Whether to send the plan: only when the plan has nodes and differs from what the model last received. | Appends the current plan as one user-role row the model reads (the person does not see it as typed). Updates task state and activity. Passes the event on unchanged. |
 | `ui.render` (`Pane`, `todo`) | Draws the plan tree. If the terminal size, placement or plan height changed, re-opens the pane so the host resizes it. | Nothing. | Returns the pane contents. May close and reopen the pane. |
+| `ui.key` (`Prompt`: `ctrl+x w`, `ctrl+x c`, `ctrl+x a`) | At the prompt, opens the web viewer, copies a login link, or approves the plan. | Takes the key. `ctrl+x w` and `ctrl+x c` pass on when `webViewer` is off. | Opens the browser, writes the clipboard, or approves the plan; shows a toast. |
+| `prompt.autocomplete` | Adds typeahead rows for `/todo` arguments: subcommands, short forms, and the values of `approval` and `color`. | Which rows to offer, from the text before the cursor. Any draft that is not a `/todo` line passes on before any state is read. | Puts its rows before the rows beneath. |
+| `prompt.suggest` | While a plan waits for approval, turns Claude Code's own next-prompt guess into `/todo approve`. | Only the engine's own suggestion, only while a plan waits. Other plugins' proposals pass untouched. | Replaces the suggested text. |
 
-Observe-only hooks: `classic.PermissionRequest`, `classic.PermissionDenied`, `classic.SubagentStart`, `classic.SubagentStop`, `classic.StopFailure`, `classic.Notification`, `classic.PreCompact`, `classic.PostCompact`, `session.compact`, `classic.PostToolUse`, `classic.PostToolUseFailure`, `turn.complete`, `session.end`. They update the plugin's own activity state and pass the host's event through unchanged. `classic.PostToolUse` also copies a finished `TaskCreate`, `TaskUpdate` or `TodoWrite` into the plan; it never changes the tool's result.
+Observe-only hooks: `classic.SessionStart`, `classic.UserPromptSubmit`, `classic.PermissionRequest`, `classic.PermissionDenied`, `classic.SubagentStart`, `classic.SubagentStop`, `classic.StopFailure`, `classic.Notification`, `classic.PreCompact`, `classic.PostCompact`, `session.compact`, `classic.PostToolUse`, `classic.PostToolUseFailure`, `session.end`. They update the plugin's own activity state and pass the host's event through unchanged. `classic.PostToolUse` also copies a finished `TaskCreate`, `TaskUpdate` or `TodoWrite` into the plan; it never changes the tool's result.
 
 </details>
 

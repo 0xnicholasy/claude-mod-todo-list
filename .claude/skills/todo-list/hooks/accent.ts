@@ -9,6 +9,13 @@ const NAMED: Record<string, string> = Object.fromEntries([
   ...BASE_NAMES.map(name => [`${name}bright`, `${name}Bright`]),
   ['claude', 'claude'],
 ])
+// The names `/todo color` offers as completions, in the renderer's spelling; `grey` is left out as a
+// second spelling of `gray`.
+export const ACCENT_NAMES: readonly string[] = [
+  'claude',
+  ...BASE_NAMES.filter(name => name !== 'grey'),
+  ...BASE_NAMES.filter(name => name !== 'grey').map(name => `${name}Bright`),
+]
 // The $.store key that keeps the colour set by `/todo color` across sessions.
 export const ACCENT_STORE_KEY = 'accentColor'
 
