@@ -1,5 +1,5 @@
 // The workflow builder through the hooks: the approval gate, the inbox poll and what Claude is told.
-import type { CommandRunInput, On } from 'claude-code'
+import type { CommandRunInput, On, PromptAutocompleteInput, PromptAutocompleteResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { MAX_INBOX_FILE_BYTES } from './edits'
@@ -21,11 +21,14 @@ type World = {
   clock: ReturnType<typeof mock.clock>
   failAck: boolean
   submitFails: boolean
+  toasts: string[]
+  suggested: string[]
+  suggestRefusals: number
 }
 
 // The world beneath the mod. `disk` is what $.fs reads back; the viewer's inbox is a line in it.
 const world = (on: On): World => {
-  const w: World = { disk: {}, rows: [], logs: [], submitted: [], commands: [], clock: mock.clock(on), failAck: false, submitFails: false }
+  const w: World = { disk: {}, rows: [], logs: [], submitted: [], commands: [], clock: mock.clock(on), failAck: false, submitFails: false, toasts: [], suggested: [], suggestRefusals: 0 }
   on('session.id', async () => ({ value: 'sess-1' }))
   on('session.cwd', async () => ({ value: '/work/app' }))
   on('process.run', async (_$, e) => {
@@ -66,7 +69,22 @@ const world = (on: On): World => {
   on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
   on('command.register', async () => ({ value: { command: 'todo' } }))
   on('ui.panes', async () => ({ value: [] }))
-  on('ui.toast', async (_$, e, next) => next(e))
+  on('ui.toast', async (_$, e, next) => {
+    w.toasts.push(e.text)
+
+    return next(e)
+  })
+  on('prompt.suggest', async (_$, e) => {
+    if (w.suggestRefusals > 0) {
+      w.suggestRefusals -= 1
+
+      return { isShown: false }
+    }
+    w.suggested.push(e.text)
+
+    return { isShown: true }
+  })
+  on('prompt.autocomplete', async () => ({ suggestions: [{ text: 'engine-row' }] }))
   on('ui.log', async (_$, e, next) => {
     w.logs.push(e.text)
 
@@ -478,4 +496,69 @@ test('an inbox file over the size cap is not read, and is logged once per episod
   size = MAX_INBOX_FILE_BYTES + 1
   await w.clock.advance(3000)
   expect(w.logs.filter(line => line.includes('inbox file is')).length).toBe(2)
+})
+
+const TURN_END = { reason: 'answer', answer: 'Approve the plan to start.', durationMs: 1, isAborted: false, turnId: 't1' } as const
+// The test engine raises prompt.autocomplete, but its types list only the events a plugin's `$` carries.
+// unknown: bridges that gap for this one event; the input and the result stay typed.
+const autocomplete = ($: Engine, input: PromptAutocompleteInput): Promise<PromptAutocompleteResult> =>
+  ($.prompt as unknown as { autocomplete: (e: PromptAutocompleteInput) => Promise<PromptAutocompleteResult> }).autocomplete(input)
+
+test('/todo a approves as /todo approve does', async ($, on) => {
+  const w = await start($, on)
+  await $.tool.call(SET)
+  expect((await $.command.run(todo('a'))).text).toBe('Plan approved (rev 1).')
+  await w.clock.advance(1)
+  expect(w.submitted[0]).toContain('I approved the plan (rev 1)')
+  expect((await $.tool.call(EDIT)).result).toBe('edited')
+})
+
+test('a waiting plan turns the engine suggestion into /todo approve, and only while it waits', async ($, on) => {
+  const w = await start($, on)
+  await $.prompt.suggest({ text: 'run the tests', origin: { kind: 'suggestion' } })
+  await $.tool.call(SET)
+  await $.prompt.suggest({ text: 'run the tests', origin: { kind: 'suggestion' } })
+  await $.prompt.suggest({ text: 'from a plugin', origin: { kind: 'plugin', name: 'other' } })
+  await $.command.run(todo('approve'))
+  await $.prompt.suggest({ text: 'run the tests', origin: { kind: 'suggestion' } })
+  expect(w.suggested).toEqual(['run the tests', '/todo approve', 'from a plugin', 'run the tests'])
+})
+
+test('the main turn ending with a waiting plan proposes /todo approve; a subagent turn does not', async ($, on) => {
+  on('turn.complete', async () => ({ text: '' }))
+  const w = await start($, on)
+  await $.tool.call(SET)
+  await $.turn.complete({ ...TURN_END, agentId: 'sub-1' })
+  await w.clock.advance(1)
+  expect(w.suggested).toEqual([])
+  await $.turn.complete(TURN_END)
+  await w.clock.advance(1)
+  expect(w.suggested).toEqual(['/todo approve'])
+})
+
+test('/todo arguments autocomplete ahead of the rows beneath; other drafts are left alone', async ($, on) => {
+  await start($, on)
+  const rows = await autocomplete($, { text: '/todo a', cursor: 7, token: 'a', start: 6 })
+  expect(rows.suggestions.map(r => r.text)).toEqual(['approve', 'approval ', 'engine-row'])
+  const other = await autocomplete($, { text: 'fix a', cursor: 5, token: 'a', start: 4 })
+  expect(other.suggestions.map(r => r.text)).toEqual(['engine-row'])
+  expect((await autocomplete($, { text: '/to', cursor: 3, token: '/to', start: 0 })).suggestions.map(r => r.text)).toEqual(['engine-row'])
+  await $.tool.call(SET)
+  expect((await autocomplete($, { text: '/to', cursor: 3, token: '/to', start: 0 })).suggestions.map(r => r.text)).toEqual(['/todo approve', 'engine-row'])
+})
+
+test('a suggestion the box refuses while the turn winds down is tried once more', async ($, on) => {
+  on('turn.complete', async () => ({ text: '' }))
+  const w = await start($, on)
+  await $.tool.call(SET)
+  w.suggestRefusals = 1
+  await $.turn.complete(TURN_END)
+  await w.clock.advance(1)
+  expect(w.suggested).toEqual([])
+  await w.clock.advance(501)
+  expect(w.suggested).toEqual(['/todo approve'])
+  w.suggestRefusals = 5
+  await $.turn.complete(TURN_END)
+  await w.clock.advance(2000)
+  expect(w.suggestRefusals).toBe(3)
 })

@@ -30,6 +30,7 @@ import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
+import { APPROVE_CHORD, APPROVE_SUGGESTION, ARGUMENT_HINT, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
 import { chordAction, COPIED_TEXT, copyFailedText, COPY_CHORD, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_CHORD, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
@@ -43,8 +44,6 @@ const DOCK_MIN_COLUMNS = 110
 // The host drops $.ui.log text over 4096 characters (T01 extra findings).
 const LOG_LIMIT = 4000
 const ASK_TOOL = 'AskUserQuestion'
-const USAGE =
-  'Usage: /todo (opens the pane) | /todo web | /todo approve | /todo approval on|off | /todo clear | /todo off | /todo on | /todo color <name|#hex|reset>'
 const POLL_MS = 1000
 // A tick claims the inbox for at most this long: a tick that died leaves no stuck claim.
 const BUSY_LEASE_MS = 10000
@@ -463,12 +462,11 @@ async function runTodoCommand(
   presentation: CommandPresentation,
   webViewer: boolean,
 ): Promise<{ text: string }> {
-  const raw = args.trim()
-  const word = raw.toLowerCase()
-  if (word === 'web') return { text: await openWebViewer($, webViewer) }
-  if (word === 'approve') return { text: await approveFromTerminal($) }
-  if (word === 'approval' || word.startsWith('approval ')) {
-    const value = word.slice('approval'.length).trim()
+  const action = parseTodoArgs(args)
+  if (action.kind === 'web') return { text: await openWebViewer($, webViewer) }
+  if (action.kind === 'approve') return { text: await approveFromTerminal($) }
+  if (action.kind === 'approval') {
+    const value = action.rest.toLowerCase()
     const on = (await read($, approvalSession)) && (await read($, settings)).approval
     if (value !== 'on' && value !== 'off') return { text: `Plan approval is ${on ? 'on' : 'off'}. ${USAGE}` }
     await update($, approvalSession, () => value === 'on')
@@ -477,8 +475,8 @@ async function runTodoCommand(
 
     return { text: value === 'on' ? 'Plan approval is on.' : 'Plan approval is off for this session.' }
   }
-  if (word === 'color' || word.startsWith('color ')) {
-    const value = raw.slice('color'.length).trim()
+  if (action.kind === 'color') {
+    const value = action.rest
     if (value.toLowerCase() === 'reset') {
       await update($, accentOverride, () => null)
       try {
@@ -505,18 +503,18 @@ async function runTodoCommand(
 
     return { text: `Accent color set to ${accent}. Saved for future sessions.` }
   }
-  if (word === '') {
+  if (action.kind === 'pane') {
     await openPane($, true)
     const tip = !presentation.isFullscreen && presentation.columns >= DOCK_MIN_COLUMNS ? DOCK_TIP : ''
 
     return { text: `Plan pane opened.${tip}` }
   }
-  if (word === 'off' || word === 'on') {
-    await update($, enforceSession, () => word === 'on')
+  if (action.kind === 'off' || action.kind === 'on') {
+    await update($, enforceSession, () => action.kind === 'on')
 
-    return { text: word === 'on' ? 'Plan enforcement is on.' : 'Plan enforcement is off for this session.' }
+    return { text: action.kind === 'on' ? 'Plan enforcement is on.' : 'Plan enforcement is off for this session.' }
   }
-  if (word !== 'clear') return { text: USAGE }
+  if (action.kind !== 'clear') return { text: USAGE }
   // The ids already issued stay recorded, and the clear counts as a replacement of the plan for batches
   // the builder wrote before it.
   await commitPlan($, 'user', await $.clock.now(), cur => ({ plan: { ...emptyPlan(), issued: cur.issued, structureRev: (cur.rev ?? 0) + 1 } }))
@@ -836,6 +834,20 @@ async function startAfterApproval($: EngineInterface, rev: number): Promise<stri
   await markSent($, ctx.print)
 
   return warning
+}
+
+// Proposes `/todo approve` as the prompt box's dim suggestion when the plan waits for the user. The box
+// takes none while the turn still runs, so a refused proposal is tried once more a moment later.
+const SUGGEST_RETRY_MS = 500
+async function proposeApprove($: EngineInterface, retry = true): Promise<void> {
+  const view = await approvalView($)
+  if (!view.pending || view.empty) return
+  $.clock.after(1, () =>
+    void guard($, 'approve suggest', undefined, async () => {
+      const shown = await $.prompt.suggest({ text: APPROVE_SUGGESTION })
+      if (!shown.isShown && retry) $.clock.after(SUGGEST_RETRY_MS, () => void guard($, 'approve suggest retry', undefined, () => proposeApprove($, false)))
+    }),
+  )
 }
 
 // `/todo approve`: approves the revision the plan has now.
@@ -1192,7 +1204,7 @@ export const register: Register = (on, options) => {
       await $.command.register({
         name: 'todo',
         description: 'Show the plan pane, open the workflow builder (/todo web), approve the plan, clear it, or turn plan enforcement or approval off or on',
-        argumentHint: 'web | approve | approval on|off | clear | off | on | color <name|#hex|reset>',
+        argumentHint: ARGUMENT_HINT,
       })
       // The pane opens unasked only when the autoOpenPane option is on, on the terminal under a
       // person at the prompt. The host leaves an unasked open undrawn below 110 columns, so the
@@ -1323,6 +1335,9 @@ export const register: Register = (on, options) => {
     await guard($, 'turn.complete', undefined, () =>
       applyActivity($, { type: 'turnComplete', reason: e.reason, agentId: e.agentId }),
     )
+    // The same suggestion when the engine's own are off. The box takes none while the turn runs, so it
+    // is proposed one event later, as approveFromTerminal starts the work.
+    if (e.agentId === undefined) await guard($, 'approve suggestion', undefined, () => proposeApprove($))
 
     return next(e)
   })
@@ -1566,13 +1581,46 @@ export const register: Register = (on, options) => {
   )
 
   // A pane hotkey never fires from the prompt, so there the footer's two actions answer the chords
-  // `ctrl+x w` and `ctrl+x c` instead. Returning `{}` without `next` takes the key. A matched key
+  // `ctrl+x w` and `ctrl+x c` instead, and `ctrl+x a` approves the plan as `/todo approve` does,
+  // whether or not the web viewer is on. Returning `{}` without `next` takes the key. A matched key
   // holds the prompt until the hook settles (50 ms at most), so the work runs unawaited, as a press does.
-  on('ui.key', { component: 'Prompt', key: ['ctrl+x w', 'ctrl+x c'] }, async ($, e, next) => {
+  on('ui.key', { component: 'Prompt', key: ['ctrl+x w', 'ctrl+x c', 'ctrl+x a'] }, async ($, e, next) => {
+    if (e.key === APPROVE_CHORD) {
+      void guard($, 'approve chord', undefined, async () => {
+        safeToast($, await approveFromTerminal($))
+      })
+      return {}
+    }
     const action = chordAction(e.key)
     if (action === undefined || !webViewer) return next(e)
     if (action === 'open') void guard($, 'viewer open chord', undefined, () => pressOpen($))
     else void guard($, 'viewer copy chord', undefined, () => pressCopy($, 'terminal'))
     return {}
+  })
+
+  // Typeahead rows for `/todo` arguments: subcommands and their short forms, then `approval` and
+  // `color` values. It runs on every keystroke, so any other draft passes on before a state read.
+  on('prompt.autocomplete', async ($, e, next) => {
+    if (!isTodoDraft(e.text) && !e.text.trimStart().startsWith('/to')) return next(e)
+
+    // The rows beneath are kept whatever happens here: only the state read and the plugin's own rows
+    // are guarded, so a failure drops this plugin's rows and nothing else.
+    const beneath = await next(e)
+    const mine = await guard($, 'prompt.autocomplete', [], async () => {
+      const view = await approvalView($)
+
+      return todoCompletions(e, view.pending && !view.empty)
+    })
+
+    return { suggestions: [...mine, ...beneath.suggestions] }
+  })
+
+  // While the plan waits for approval, the engine's own guess at the next prompt becomes
+  // `/todo approve`: Tab takes it, Enter runs it. Other plugins' proposals pass untouched.
+  on('prompt.suggest', async ($, e, next) => {
+    if (e.origin.kind !== 'suggestion') return next(e)
+    const view = await guard($, 'prompt.suggest', { pending: false, empty: true }, () => approvalView($))
+
+    return view.pending && !view.empty ? next({ ...e, text: APPROVE_SUGGESTION }) : next(e)
   })
 }
