@@ -1,10 +1,10 @@
 // The web viewer footer of the Plan pane, one row: `Web 127.0.0.1:<port>  <Open>  <Copy link>`.
 // A Button hotkey presses only while the pane holds focus (ctrl+x tab, a click), never from the
-// composer, so the prompt gets its own keys: the unbound chords `ctrl+x w` and `ctrl+x c`, taken by
-// a `ui.key` hook. The footer always names the key that works from where the keyboard is, and
-// footerModel sizes the row for the form in use:
+// composer. From the prompt the same two actions are the commands `/todo w` and `/todo c`: a prompt
+// chord would have to share a prefix with Claude Code's own bindings. The footer always names what
+// works from where the keyboard is, and footerModel sizes the row for the form in use:
 // - focused: `w: Open  c: Copy link`;
-// - unfocused: `ctrl+x w: Open  ctrl+x c: Copy link`.
+// - unfocused: `/todo w: Open  /todo c: Copy link`.
 // Both forms are plain buttons, so a click presses them too.
 // Pure logic only: the pane never draws a login URL (`?c=<code>` works once and for 120 seconds), so it keeps
 // just the port of the last launch. The address is plain text, not a Link: a terminal without OSC 8
@@ -17,16 +17,11 @@ export const OPEN_HOTKEY = 'w'
 export const OPEN_LABEL = 'Open'
 export const COPY_HOTKEY = 'c'
 export const COPY_LABEL = 'Copy link'
-// The prompt chords: `ctrl+x` starts bound chords, so a chord ending in an unbound letter reaches a
-// `ui.key` hook spelled whole and never types into the prompt.
-export const OPEN_CHORD = `ctrl+x ${OPEN_HOTKEY}`
-export const COPY_CHORD = `ctrl+x ${COPY_HOTKEY}`
-export const PROMPT_CHORDS = [OPEN_CHORD, COPY_CHORD] as const
-export type ViewerAction = 'open' | 'copy'
-export const chordAction = (key: string): ViewerAction | undefined =>
-  key === OPEN_CHORD ? 'open' : key === COPY_CHORD ? 'copy' : undefined
-// The key a footer button names: the hotkey inside the focused pane, the chord from the prompt.
-export const keyLabel = (hotkey: string, focused: boolean): string => (focused ? hotkey : `ctrl+x ${hotkey}`)
+// What a footer button names: the hotkey inside the focused pane, the `/todo` short form (the same
+// letter) from the prompt.
+export const keyLabel = (hotkey: string, focused: boolean): string => (focused ? hotkey : `/todo ${hotkey}`)
+export const OPEN_COMMAND = keyLabel(OPEN_HOTKEY, false)
+export const COPY_COMMAND = keyLabel(COPY_HOTKEY, false)
 export const COPIED_TEXT = 'Login link copied; it works once, within 2 minutes.'
 // The keys work only while the pane has focus and Copy is dropped on a narrow pane, so the text names the
 // command that always works.

@@ -1,11 +1,11 @@
 import { expect, test } from 'claude-code/testing'
-import { chordAction, FOOTER_ROWS, footerModel, footerRowsFor, portOf, PROMPT_CHORDS } from './viewer-link'
+import { COPY_COMMAND, FOOTER_ROWS, footerModel, footerRowsFor, keyLabel, OPEN_COMMAND, portOf } from './viewer-link'
 
 const CODE = 'abcdefghij0123456789_-ABCDEF'
 const ON = { webViewer: true, agentView: false, port: 47390, width: 80, bodyRows: 20, focused: true }
 // The drawn row at full width, written out by hand so the test does not share the model's arithmetic.
 const FULL_ROW = 'Web 127.0.0.1:47390  w: Open  c: Copy link'
-const FULL_ROW_UNFOCUSED = 'Web 127.0.0.1:47390  ctrl+x w: Open  ctrl+x c: Copy link'
+const FULL_ROW_UNFOCUSED = 'Web 127.0.0.1:47390  /todo w: Open  /todo c: Copy link'
 
 test('portOf reads the port of a valid login URL and rejects the rest', () => {
   expect(portOf(`http://127.0.0.1:47390/?c=${CODE}`)).toBe(47390)
@@ -42,33 +42,30 @@ test('footerModel fits the drawn row to the width: the address shortens, then Co
   expect(footerModel({ ...ON, width: 10 })).toBeNull()
 })
 
-test('footerModel sizes the unfocused row for the prompt chords it names', () => {
+test('footerModel sizes the unfocused row for the /todo short forms it names', () => {
   const off = { ...ON, focused: false }
   expect(footerModel({ ...off, width: FULL_ROW_UNFOCUSED.length })).toEqual({ address: '127.0.0.1:47390', showCopy: true })
   expect(footerModel({ ...off, width: FULL_ROW_UNFOCUSED.length - 1 })).toEqual({ address: '127.0.0.1:473…', showCopy: true })
-  // `Web ctrl+x w: Open` is 18 wide; Copy needs 2 + `ctrl+x c: Copy link` (19) = 21 more.
-  expect(footerModel({ ...off, port: null, width: 18 })).toEqual({ address: undefined, showCopy: false })
-  expect(footerModel({ ...off, port: null, width: 17 })).toBeNull()
-  expect(footerModel({ ...off, width: 38 })?.showCopy).toBe(false)
-  expect(footerModel({ ...off, width: 39 })?.showCopy).toBe(true)
+  // `Web /todo w: Open` is 17 wide; Copy needs 2 + `/todo c: Copy link` (18) = 20 more.
+  expect(footerModel({ ...off, port: null, width: 17 })).toEqual({ address: undefined, showCopy: false })
+  expect(footerModel({ ...off, port: null, width: 16 })).toBeNull()
+  expect(footerModel({ ...off, width: 36 })?.showCopy).toBe(false)
+  expect(footerModel({ ...off, width: 37 })?.showCopy).toBe(true)
 })
 
-test('chordAction maps the two prompt chords and nothing else', () => {
-  // register.tsx spells these literals in its ui.key matcher; they must stay the chords named here.
-  expect(PROMPT_CHORDS).toEqual(['ctrl+x w', 'ctrl+x c'])
-  expect(chordAction('ctrl+x w')).toBe('open')
-  expect(chordAction('ctrl+x c')).toBe('copy')
-  expect(chordAction('w')).toBeUndefined()
-  expect(chordAction('c')).toBeUndefined()
-  expect(chordAction('ctrl+x x')).toBeUndefined()
+test('the footer names the pane hotkey when focused and the /todo short form from the prompt', () => {
+  // commands.ts parses these short forms: `/todo w` opens the viewer, `/todo c` copies the link.
+  expect(keyLabel('w', true)).toBe('w')
+  expect(OPEN_COMMAND).toBe('/todo w')
+  expect(COPY_COMMAND).toBe('/todo c')
 })
 
 test('footerModel parts always fit the width in both modes', () => {
   const drawn = (m: { address: string | undefined; showCopy: boolean }, focused: boolean): number =>
     'Web '.length +
     (m.address === undefined ? 0 : m.address.length + 2) +
-    (focused ? 'w: Open'.length : 'ctrl+x w: Open'.length) +
-    (m.showCopy ? 2 + (focused ? 'c: Copy link'.length : 'ctrl+x c: Copy link'.length) : 0)
+    (focused ? 'w: Open'.length : '/todo w: Open'.length) +
+    (m.showCopy ? 2 + (focused ? 'c: Copy link'.length : '/todo c: Copy link'.length) : 0)
   for (const focused of [true, false]) {
     for (let width = 1; width <= 80; width++) {
       const m = footerModel({ ...ON, width, focused })

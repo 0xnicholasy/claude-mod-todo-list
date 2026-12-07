@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { APPROVE_CHORD, APPROVE_SUGGESTION, ARGUMENT_HINT, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
+import { APPROVE_SUGGESTION, approvesOnEnter, ARGUMENT_HINT, isPlainSubmit, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
 
 // The box as the person left it, the cursor at the end and the token the last run of non-spaces.
 const box = (text: string): { text: string; cursor: number; token: string; start: number } => {
@@ -20,7 +20,9 @@ test('parseTodoArgs reads full names and short forms, in any case', () => {
 })
 
 test('parseTodoArgs gives no short form to the commands that drop a plan or a guard', () => {
-  for (const word of ['c', 'cl', 'o', 'of', 'ap', 'approva']) expect(parseTodoArgs(word)).toEqual({ kind: 'unknown' })
+  for (const word of ['cl', 'o', 'of', 'ap', 'approva']) expect(parseTodoArgs(word)).toEqual({ kind: 'unknown' })
+  // `c` is Copy, which changes nothing; it never reaches clear.
+  expect(parseTodoArgs('c')).toEqual({ kind: 'copy', rest: '' })
 })
 
 test('parseTodoArgs refuses extra words after a subcommand that takes none', () => {
@@ -30,8 +32,8 @@ test('parseTodoArgs refuses extra words after a subcommand that takes none', () 
 })
 
 test('the usage line and the argument hint name every subcommand and the main short forms', () => {
-  for (const name of ['approve (or a)', 'web (or w)', 'approval on|off', '/todo clear', '/todo off', '/todo on', 'color <name|#hex|reset>']) expect(USAGE).toContain(name)
-  expect(ARGUMENT_HINT.startsWith('approve (a) | web (w) | approval on|off')).toBe(true)
+  for (const name of ['approve (or a)', 'web (or w)', 'copy (or c)', 'approval on|off', '/todo clear', '/todo off', '/todo on', 'color <name|#hex|reset>']) expect(USAGE).toContain(name)
+  expect(ARGUMENT_HINT.startsWith('approve (a) | web (w) | copy (c) | approval on|off')).toBe(true)
 })
 
 test('isTodoDraft needs the command and a space after it', () => {
@@ -47,7 +49,7 @@ test('the first word completes by name prefix and by short form', () => {
   expect(texts('/todo y')).toEqual(['approve'])
   expect(texts('/todo ok')).toEqual(['approve'])
   expect(texts('/todo o')).toEqual(['off', 'on'])
-  expect(texts('/todo C')).toEqual(['clear', 'color '])
+  expect(texts('/todo C')).toEqual(['copy', 'clear', 'color '])
   expect(texts('/todo x')).toEqual([])
 })
 
@@ -85,7 +87,32 @@ test('only the text before the cursor is read', () => {
   expect(todoCompletions({ text, cursor: 8, token: 'ap', start: 6 }, false).map(row => row.text)).toEqual(['approve', 'approval '])
 })
 
-test('the approve chord is the literal register.tsx names in its ui.key matcher', () => {
-  expect(APPROVE_CHORD).toBe('ctrl+x a')
+test('the dim suggestion is the full approve command', () => {
   expect(APPROVE_SUGGESTION).toBe('/todo approve')
+})
+
+const ENTER = { key: 'return', action: 'chat:submit' } as const
+
+test('only a plain Enter that would submit counts as a submit', () => {
+  expect(isPlainSubmit(ENTER)).toBe(true)
+  expect(isPlainSubmit({ ...ENTER, shift: true })).toBe(false)
+  expect(isPlainSubmit({ ...ENTER, ctrl: true })).toBe(false)
+  expect(isPlainSubmit({ ...ENTER, meta: true })).toBe(false)
+  expect(isPlainSubmit({ key: 'return', action: 'chat:newline' })).toBe(false)
+  expect(isPlainSubmit({ key: 'return' })).toBe(false)
+  expect(isPlainSubmit({ key: 'a', action: 'chat:submit' })).toBe(false)
+})
+
+test('Enter approves only on an empty prompt while a plan waits', () => {
+  expect(approvesOnEnter(ENTER, '', true)).toBe(true)
+  expect(approvesOnEnter(ENTER, '  \n', true)).toBe(true)
+  expect(approvesOnEnter(ENTER, '', false)).toBe(false)
+  expect(approvesOnEnter(ENTER, 'fix the tests', true)).toBe(false)
+  expect(approvesOnEnter({ ...ENTER, shift: true }, '', true)).toBe(false)
+})
+
+test('/todo c and /todo copy copy the login link', () => {
+  expect(parseTodoArgs('c')).toEqual({ kind: 'copy', rest: '' })
+  expect(parseTodoArgs('copy')).toEqual({ kind: 'copy', rest: '' })
+  expect(parseTodoArgs('c now')).toEqual({ kind: 'unknown' })
 })

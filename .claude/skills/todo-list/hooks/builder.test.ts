@@ -562,3 +562,16 @@ test('a suggestion the box refuses while the turn winds down is tried once more'
   await w.clock.advance(2000)
   expect(w.suggestRefusals).toBe(3)
 })
+
+test('/todo c copies a fresh login link without opening the browser', async ($, on) => {
+  const copied: string[] = []
+  on('ui.copy', async (_$, e) => {
+    copied.push(e.text)
+
+    return { value: { isCopied: true } }
+  })
+  const w = await start($, on)
+  expect((await $.command.run(todo('c'))).text).toBe('Login link copied; it works once, within 2 minutes.')
+  expect(copied).toEqual([URL])
+  expect(w.commands.some(c => c[0] === 'open')).toBe(false)
+})
