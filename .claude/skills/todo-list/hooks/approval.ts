@@ -110,7 +110,25 @@ const markAdded = (prev: Plan, next: Plan): PlanNode[] => {
 // - `lastClaudeRev` is the revision of Claude's latest change; the user may approve any revision from
 //   there on. `userEdited` stays set once the user changed the plan.
 // Returns `prev` itself when nothing changed.
-export const commit = (prev: Plan, next: Plan, actor: PlanActor, now: number): Plan => {
+export type ApprovalRule = { minSteps: number; nested: boolean; parallel: boolean; userSteps: boolean }
+
+export const DEFAULT_APPROVAL_RULE: ApprovalRule = { minSteps: 5, nested: true, parallel: true, userSteps: true }
+
+// True when the plan is long or complicated enough to wait for the user. Every step counts toward
+// minSteps, mirrored TodoWrite/Task steps included, so a long task list cannot skip the wait by
+// arriving through TodoWrite; nesting, parallel groups and owners are read from Claude's own plan
+// steps only. minSteps 0 or 1 makes every non-empty plan wait.
+export const needsApproval = (plan: Plan, rule: ApprovalRule): boolean => {
+  if (plan.nodes.length === 0) return false
+  if (plan.nodes.length >= rule.minSteps) return true
+  const own = plan.nodes.filter(n => n.source === 'plan')
+  if (rule.nested && own.some(n => n.parentId !== null)) return true
+  if (rule.parallel && own.some(n => n.parallel === true)) return true
+
+  return rule.userSteps && own.some(n => n.owner === 'user' || n.owner === 'both')
+}
+
+export const commit = (prev: Plan, next: Plan, actor: PlanActor, now: number, rule: ApprovalRule = DEFAULT_APPROVAL_RULE): Plan => {
   if (fullSig(prev) === fullSig(next)) return prev
   const rev = (prev.rev ?? 0) + 1
   const was = approvalOf(prev)
@@ -118,8 +136,13 @@ export const commit = (prev: Plan, next: Plan, actor: PlanActor, now: number): P
   let nodes = next.nodes
   if (next.nodes.length === 0) approval = actor === 'claude' && was.state === 'draft' ? was : NO_APPROVAL
   else if (actor === 'claude' && (contentChanged(prev, next) || was.state === 'none')) {
-    if (was.state === 'approved' && pureAdd(prev, next)) nodes = markAdded(prev, next)
-    else approval = { ...was, state: 'draft' }
+    const big = needsApproval(next, rule)
+    if (was.state === 'approved' && was.auto === true) {
+      // Approved by the rule, not by the user: it stays approved only while it still needs no approval.
+      approval = big ? { state: 'draft', approvedRev: was.approvedRev, approvedAt: was.approvedAt } : { state: 'approved', approvedRev: rev, approvedAt: now, auto: true }
+    } else if (was.state === 'approved' && pureAdd(prev, next)) nodes = markAdded(prev, next)
+    else if (big) approval = { state: 'draft', approvedRev: was.approvedRev, approvedAt: was.approvedAt }
+    else approval = { state: 'approved', approvedRev: rev, approvedAt: now, auto: true }
   } else if (was.state === 'none') approval = { state: 'approved', approvedRev: rev, approvedAt: now }
 
   return {
@@ -161,6 +184,8 @@ export const approvalWaitText = (webViewer: boolean, empty = false): string =>
   empty
     ? 'The plan is empty and still waits for the user, so the work stays blocked. Write a new plan with op "set", then end your turn and ask the user to approve it. The user can also type /todo clear to drop the empty plan.'
     : `The plan is waiting for the user's approval. Do not start the work. End your turn now: summarize the plan in one or two lines and ask the user to review and approve it. ${webViewer ? HOW_TO_APPROVE : HOW_TO_APPROVE_NO_VIEWER}`
+
+export const AUTO_APPROVED_TEXT = 'This plan is small, so it needs no approval from the user. Start the work now.'
 
 export const DRAFT_TOOL_NOTE = approvalWaitText(true)
 

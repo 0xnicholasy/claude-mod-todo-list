@@ -4,3 +4,4 @@ node_modules/
 .claude/skills/todo-list/tsconfig.json
 *.log
 tasks/
+*.tsbuildinfo

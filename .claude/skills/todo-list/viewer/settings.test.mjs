@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { DEFAULT_SETTINGS, parseSettings, readSettings, sanitizeSettings, settingsFile, writeSettings } from './settings.mjs'
+
+test('known keys with the right types are kept, the rest is dropped', () => {
+  const raw = { v: 1, approval: false, enforce: 'no', openBuilder: false, autoOpenPane: true, webViewer: false, extra: 1, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } }
+  assert.deepEqual(sanitizeSettings(raw), { approval: false, openBuilder: false, autoOpenPane: true, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } })
+})
+
+test('minSteps is clamped to an integer 0..50 and invalid rule keys take their defaults', () => {
+  assert.equal(sanitizeSettings({ approvalRule: { minSteps: 99.7 } }).approvalRule.minSteps, 50)
+  assert.equal(sanitizeSettings({ approvalRule: { minSteps: -4 } }).approvalRule.minSteps, 0)
+  assert.equal(sanitizeSettings({ approvalRule: { minSteps: 2.9 } }).approvalRule.minSteps, 2)
+  assert.deepEqual(sanitizeSettings({ approvalRule: { minSteps: 'x', nested: 1 } }).approvalRule, DEFAULT_SETTINGS.approvalRule)
+  assert.deepEqual(sanitizeSettings({ approvalRule: 'x' }), {})
+  assert.deepEqual(sanitizeSettings([1]), {})
+  assert.deepEqual(parseSettings('{broken'), {})
+})
+
+test('writeSettings stores validated values atomically with mode 0600 and readSettings reads them back', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-settings-'))
+  const dir = path.join(folder, 'sessions')
+  const stored = writeSettings(dir, { approval: false, approvalRule: { minSteps: 400 }, bogus: true })
+  assert.deepEqual(stored, { approval: false, approvalRule: { ...DEFAULT_SETTINGS.approvalRule, minSteps: 50 } })
+  assert.deepEqual(readSettings(dir), stored)
+  assert.equal(fs.statSync(settingsFile(dir)).mode & 0o777, 0o600)
+  assert.deepEqual(fs.readdirSync(folder), ['settings.json'])
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile(dir), 'utf8')).v, 1)
+  fs.rmSync(folder, { recursive: true, force: true })
+})

@@ -971,3 +971,59 @@ test('ensure --focus prints {"focused":true,"port":N} and no url when a page too
   await server.close()
   fs.rmSync(folder, { recursive: true, force: true })
 })
+
+// ---- settings: GET and POST /api/settings write <config>/todo-list/settings.json beside the sessions folder
+
+const postSettings = (port, { cookie = COOKIE, origin = `http://127.0.0.1:${port}`, csrf = CSRF, type = 'application/json', body = '' } = {}) => {
+  const headers = { 'Content-Type': type, 'Content-Length': Buffer.byteLength(body) }
+  if (origin !== null) headers.Origin = origin
+  if (csrf !== null) headers['X-TLV-CSRF'] = csrf
+
+  return request(port, '/api/settings', { method: 'POST', cookie, headers, body })
+}
+
+test('GET and POST /api/settings take the write checks, clamp values and write the file atomically with mode 0600', async () => {
+  const folder = temp('todo-settings-srv-')
+  const sessions = path.join(folder, 'sessions')
+  fs.mkdirSync(sessions, { recursive: true })
+  const settingsServer = await startServer({ dir: sessions, port: 0, master: MASTER, csrf: CSRF })
+  const { port } = settingsServer
+  try {
+    const cookie = await loginCookie(port)
+    const file = path.join(folder, 'settings.json')
+    const body = JSON.stringify({ approval: false, approvalRule: { minSteps: 99, nested: false }, enforce: 'x', junk: 1 })
+    assert.equal((await request(port, '/api/settings')).status, 401)
+    assert.equal((await postSettings(port, { cookie: '', body })).status, 401)
+    assert.equal((await postSettings(port, { cookie, origin: 'http://evil.example', body })).status, 403)
+    assert.equal((await postSettings(port, { cookie, csrf: 'wrong', body })).status, 403)
+    assert.equal((await postSettings(port, { cookie, csrf: null, body })).status, 403)
+    assert.equal(fs.existsSync(file), false)
+    assert.equal((await postSettings(port, { cookie, body: '{nope' })).status, 400)
+    assert.equal((await postSettings(port, { cookie, body: '[1]' })).status, 400)
+    assert.equal((await postSettings(port, { cookie, body: JSON.stringify({ pad: 'x'.repeat(5000) }) })).status, 413)
+    assert.equal(fs.existsSync(file), false)
+    const empty = JSON.parse((await request(port, '/api/settings', { cookie })).body)
+    assert.deepEqual(empty.settings, {})
+    assert.equal(empty.defaults.approvalRule.minSteps, 5)
+    const saved = await postSettings(port, { cookie, body })
+    assert.equal(saved.status, 200)
+    const stored = { approval: false, approvalRule: { minSteps: 50, nested: false, parallel: true, userSteps: true } }
+    assert.deepEqual(JSON.parse(saved.body).settings, stored)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, ...stored })
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    assert.deepEqual(fs.readdirSync(folder).sort(), ['sessions', 'settings.json'])
+    assert.deepEqual(JSON.parse((await request(port, '/api/settings', { cookie })).body).settings, stored)
+    assert.equal((await postSettings(port, { cookie, type: 'text/plain', body })).status, 415)
+  } finally {
+    await settingsServer.close()
+    fs.rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('a v2 snapshot passes its four session settings on, and drops a malformed or extra-keyed set', () => {
+  const settings = { approval: false, enforce: true, openBuilder: true, autoOpenPane: false }
+  assert.deepEqual(sanitizeSnapshot(record2('s', { settings: { ...settings, extra: 'x' } })).settings, settings)
+  assert.equal('settings' in sanitizeSnapshot(record2('s', { settings: { ...settings, approval: 'no' } })), false)
+  assert.equal('settings' in sanitizeSnapshot(record2('s')), false)
+  assert.equal('settings' in sanitizeSnapshot(record('s', { settings })), false)
+})

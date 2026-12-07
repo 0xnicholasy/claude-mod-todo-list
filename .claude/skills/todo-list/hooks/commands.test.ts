@@ -15,7 +15,7 @@ test('parseTodoArgs reads full names and short forms, in any case', () => {
   for (const word of ['approve', 'a', 'A', 'y', 'yes', 'ok', ' OK ']) expect(parseTodoArgs(word)).toEqual({ kind: 'approve', rest: '' })
   expect(parseTodoArgs('w')).toEqual({ kind: 'web', rest: '' })
   expect(parseTodoArgs('approval OFF')).toEqual({ kind: 'approval', rest: 'OFF' })
-  expect(parseTodoArgs('colour #AABBCC')).toEqual({ kind: 'color', rest: '#AABBCC' })
+  expect(parseTodoArgs('color red')).toEqual({ kind: 'unknown' })
   expect(parseTodoArgs('clear')).toEqual({ kind: 'clear', rest: '' })
 })
 
@@ -32,7 +32,7 @@ test('parseTodoArgs refuses extra words after a subcommand that takes none', () 
 })
 
 test('the usage line and the argument hint name every subcommand and the main short forms', () => {
-  for (const name of ['approve (or a)', 'web (or w)', 'copy (or c)', 'approval on|off', '/todo clear', '/todo off', '/todo on', 'color <name|#hex|reset>']) expect(USAGE).toContain(name)
+  for (const name of ['approve (or a)', 'web (or w)', 'copy (or c)', 'approval on|off', '/todo clear', '/todo off', '/todo on']) expect(USAGE).toContain(name)
   expect(ARGUMENT_HINT.startsWith('approve (a) | web (w) | copy (c) | approval on|off')).toBe(true)
 })
 
@@ -49,7 +49,7 @@ test('the first word completes by name prefix and by short form', () => {
   expect(texts('/todo y')).toEqual(['approve'])
   expect(texts('/todo ok')).toEqual(['approve'])
   expect(texts('/todo o')).toEqual(['off', 'on'])
-  expect(texts('/todo C')).toEqual(['copy', 'clear', 'color '])
+  expect(texts('/todo C')).toEqual(['copy', 'clear'])
   expect(texts('/todo x')).toEqual([])
 })
 
@@ -62,13 +62,10 @@ test('a word typed in full that takes no argument gets no row, one that takes an
   expect(todoCompletions(box('/todo ap'), false)[0]?.description).toBe('Approve the plan so Claude starts (or a)')
 })
 
-test('the second word completes the values of approval and color', () => {
+test('the second word completes the values of approval', () => {
   expect(texts('/todo approval o')).toEqual(['on', 'off'])
   expect(texts('/todo approval of')).toEqual(['off'])
   expect(texts('/todo approval off')).toEqual([])
-  expect(texts('/todo color re')).toEqual(['red', 'redBright', 'reset'])
-  expect(texts('/todo colour cl')).toEqual(['claude'])
-  expect(texts('/todo color gr')).toEqual(['green', 'gray', 'greenBright', 'grayBright'])
   expect(texts('/todo approve x')).toEqual([])
   expect(texts('/todo approval on x')).toEqual([])
 })

@@ -13,7 +13,7 @@ const plan: Plan = {
   issued: [{ parent: '', last: 1 }], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 },
 }
 const activity: ActivityState = { ...emptyActivity(5), phase: 'tool', tool: 'Bash', subagents: ['a1'], running: [{ id: 't', tool: 'Bash' }] }
-const input: SnapshotInput = { sessionId: 's-1', cwd: '/work/app/', name: 'Fix login', startedAt: 1, updatedAt: 2, accent: 'claude', plan, activity, approvalRequired: true, canEdit: true }
+const input: SnapshotInput = { sessionId: 's-1', cwd: '/work/app/', name: 'Fix login', startedAt: 1, updatedAt: 2, accent: 'claude', plan, activity, approvalRequired: true, canEdit: true, settings: { approval: true, enforce: false, openBuilder: true, autoOpenPane: false } }
 const NODE_1 = { id: '1', parentId: null, title: 'Build', activeForm: 'Building', status: 'in_progress', parallel: true, owner: 'claude', order: 1 }
 
 test('snapshotDir prefers the config dir, falls back to HOME, and is undefined when both are empty', async () => {
@@ -52,6 +52,7 @@ test('toSnapshot keeps the plan fields the viewer draws and drops internal ones'
     approvalRequired: true,
     idle: false,
     canEdit: true,
+    settings: { approval: true, enforce: false, openBuilder: true, autoOpenPane: false },
     activity: { phase: 'tool', tool: 'Bash', subagents: ['a1'] },
   })
   expect(JSON.stringify(snap)).not.toMatch(/externalId|issued|source|running|since/)
