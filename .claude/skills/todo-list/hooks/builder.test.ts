@@ -500,8 +500,8 @@ test('an inbox file over the size cap is not read, and is logged once per episod
 
 const TURN_END = { reason: 'answer', answer: 'Approve the plan to start.', durationMs: 1, isAborted: false, turnId: 't1' } as const
 // The test engine raises prompt.autocomplete, but its types list only the events a plugin's `$` carries.
-// unknown: bridges that gap for this one event; the input and the result stay typed.
 const autocomplete = ($: Engine, input: PromptAutocompleteInput): Promise<PromptAutocompleteResult> =>
+  // unknown: bridges that gap for this one event; the input and the result stay typed.
   ($.prompt as unknown as { autocomplete: (e: PromptAutocompleteInput) => Promise<PromptAutocompleteResult> }).autocomplete(input)
 
 test('/todo a approves as /todo approve does', async ($, on) => {

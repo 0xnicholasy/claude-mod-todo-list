@@ -230,7 +230,7 @@ The plugin sends the current plan to the model at the start of each turn as a us
 
 ## Development
 
-`npm run check` runs `validate` (`claude plugin validate`), `typecheck` (`tsc -p tsconfig.json`), `test` (`claude plugin test`) and `test:viewer` (`node --test` on the viewer's `*.test.mjs`). Validate and test need the `claude` CLI and run locally only; CI runs typecheck.
+`npm run check` runs `validate` (`claude plugin validate`), `typecheck` (`tsc -p tsconfig.json`), `lint:rules` (`scripts/check-rules.mjs`, the shared code rules), `test` (`claude plugin test`) and `test:viewer` (`node --test` on the viewer's `*.test.mjs`). Validate and test need the `claude` CLI and run locally only; CI runs typecheck, lint:rules and test:viewer.
 
 - Mod path: `.claude/skills/todo-list/` (manifest `.claude-plugin/plugin.json`, hooks in `hooks/`, state contract in `types/index.d.ts`). The marketplace manifest is `.claude-plugin/marketplace.json`. Bump the version in `plugin.json` for releases.
 - Hot reload: saving a file in the mod reloads the module in a running session. The plan survives because state lives in `$.state` atoms and not in module variables.

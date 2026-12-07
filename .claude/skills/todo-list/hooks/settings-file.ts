@@ -27,6 +27,7 @@ export const MAX_MIN_STEPS = 50
 // The file sits in the parent folder of the sessions snapshot dir.
 export const settingsFilePath = (sessionsDir: string): string => `${sessionsDir.replace(/\/+$/, '').replace(/\/[^/]*$/, '')}/settings.json`
 
+// Type guard over untyped JSON values, so the input has to be unknown.
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean'
 
 // minSteps is clamped to an integer 0..50; a non-number is dropped.
