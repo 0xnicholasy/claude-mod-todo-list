@@ -1,26 +1,30 @@
 <div align="center">
   <img src=".claude/skills/todo-list/.claude-plugin/icon.png" alt="Todo List icon" width="120" height="120">
   <h1>Todo List for Claude Code</h1>
-  <p>Claude's task plan as a live tree in a pane and the status line.</p>
+  <p>Claude's task plan as a live flowchart you review and approve, plus a terminal pane and the status line.</p>
 
   [![CI](https://github.com/0xnicholasy/claude-mod-todo-list/actions/workflows/ci.yml/badge.svg)](https://github.com/0xnicholasy/claude-mod-todo-list/actions/workflows/ci.yml) ![Version](https://img.shields.io/github/package-json/v/0xnicholasy/claude-mod-todo-list?filename=.claude%2Fskills%2Ftodo-list%2F.claude-plugin%2Fplugin.json&label=version) [![License](https://img.shields.io/github/license/0xnicholasy/claude-mod-todo-list)](LICENSE) [![Stars](https://img.shields.io/github/stars/0xnicholasy/claude-mod-todo-list?style=flat)](https://github.com/0xnicholasy/claude-mod-todo-list/stargazers)
 
   <a href="#installation">Install</a> · <a href="#usage">Usage</a> · <a href="#configuration">Configuration</a> · <a href="#how-it-works-hooks">How it works</a>
 </div>
 
-Todo List is a Claude Code plugin that shows Claude's task plan as a live flowchart in a local web viewer, as a tree in a pane, and in the status line, with live activity. Claude writes the plan through a plugin tool, `mcp__todo-list__plan`, and state-changing tools wait until a plan exists.
+Todo List is a Claude Code plugin that shows Claude's task plan as a live flowchart in a local web viewer, as a tree in a pane, and in the status line, with live activity. Claude writes the plan through a plugin tool, `mcp__todo-list__plan`, and state-changing tools wait until a plan exists. You can edit the plan and approve it before Claude starts.
 
-![Todo List pane showing a plan tree with completed, running and blocked steps](docs/pane.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/viewer-dark.png">
+  <img src="docs/viewer-light.png" alt="The web viewer: live sessions on the left, and the selected plan as a flowchart with done, running, parallel and blocked steps">
+</picture>
 
 ## Features
 
 - Plan tree tool. Claude writes a tree (up to 3 levels, 60 nodes) through `mcp__todo-list__plan`. Steps that do not conflict can be grouped as parallel.
-- Web viewer. `/todo web` opens a local page with every session's plan as a flowchart: groups, parallel branches with fork and join bars, and live status. It updates as the plan changes.
+- Web viewer. `/todo web` opens a local page with each live session's plan as a flowchart: groups, parallel branches with fork and join bars, and live status. It updates as the plan changes. Inactive and ended sessions stay out of the way until you ask for them.
+- Workflow builder. Edit the plan on the canvas, give steps to yourself or Claude, and approve it. Claude waits for your approval before it changes anything.
 - Chain view. For a feature planned with `/ultraplan`, the web viewer draws its whole todo chain from `docs/<slug>/TODO.md`: every todo, its dependencies, its status and PR, and which session is working on which todo.
 - Pane and status line. Both draw the tree with per-node status and a progress bar. The pane opens when you run `/todo`. The pane footer has Open (the web viewer) and Copy link (a login link) buttons; `w` and `c` press them while the pane has the keyboard.
 - Live activity. The current activity (running a tool, waiting for permission, compacting, subagents running) comes from session events, not from Claude's own report.
 - Plan-first enforcement. Edit, Write, Bash and other state-changing tools are denied until a plan exists. Enforcement fails open and can be turned off.
-- `/todo` command. Open the pane or the web viewer, clear the plan, switch enforcement, and set the accent color (Claude orange by default, saved across sessions).
+- `/todo` command. Open the pane or the web viewer, approve the plan, clear it, switch enforcement, and set the accent color (Claude orange by default, saved across sessions). Approve with `/todo a`, with Tab and Enter on the suggested `/todo approve`, or with `ctrl+x a`; subcommands autocomplete.
 
 ## Installation
 
@@ -30,6 +34,8 @@ Install from GitHub:
 /plugin marketplace add 0xnicholasy/claude-mod-todo-list
 /plugin install todo-list@claude-mod-todo-list
 ```
+
+It is also listed in the [claude-mods](https://github.com/0xnicholasy/claude-mods) marketplace with the other mods: `/plugin marketplace add 0xnicholasy/claude-mods`, then `/plugin install todo-list@claude-mods`.
 
 The same works from the shell as `claude plugin marketplace add ...` and `claude plugin install ...`. Set options at install with `--config`, for example `--config accentColor=#c084fc` or `--config enforce=false`. Add `-s project` to install for one project only (scopes: `user`, `project`, `local`; default `user`).
 
@@ -101,6 +107,11 @@ A long feature planned with `/ultraplan` runs as a chain of todos (T01, T02, ...
 
 The web viewer is also a builder: you review and edit the plan Claude drafts, then approve it. Claude does not start until you do.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/builder-dark.png">
+  <img src="docs/builder-light.png" alt="A draft plan in the workflow builder with the Approve and start button">
+</picture>
+
 - Approval flow. When Claude writes or reworks a plan (adds, removes or moves steps, or changes a title, how, done-when, owner or parallel flag) the plan becomes a draft. While it is a draft, only an allowlist runs: the plan tool, Read, Grep, Glob, LS, NotebookRead, WebFetch, WebSearch, ToolSearch, AskUserQuestion, the task mirrors (TodoWrite, TaskCreate, TaskUpdate, TaskList, TaskGet) and ExitPlanMode and EnterPlanMode. Everything else is denied, including every other MCP tool and any call made by a subagent, and Claude is told to summarize the plan and ask you to review it (naming the builder and `/todo approve`, or only `/todo approve` when `webViewer` is off). The builder opens in your browser the first time per session (`openBuilder`), with a one-line notice. Press "Approve and start" in the page, or type `/todo approve` in the terminal. Claude then starts: at once with a prompt if the session is idle, or as a note it reads before its next step if it is mid-turn. Status, note and activeForm changes by Claude never put the plan back to draft, and your own edits never change the approval state. Once the plan is approved, Claude adding new steps does not void the approval: the new steps are marked "Added by Claude after approval" until you approve again, while changing the title, how, done-when, owner or parallel flag of, removing or moving a step that existed at approval, or replacing the plan, puts it back to draft. You can approve the revision you looked at even after your own edits; if Claude changed the plan since, it is refused ("The plan changed since you looked; review it again.").
 - Owners. Each step has an owner: Claude (default), you, or both. Claude cannot mark a step you own as done, change its owner back, or remove it; you do it in the builder. When Claude's task list tries to change the status of a step you own, the change is not applied and Claude is told. If you add a sub-step under a step Claude already has work in, that step's own work moves into a new first sub-step, so the group's status (which comes from its sub-steps) never hides it; Claude is told. Claude cannot replace (`set`) a plan you have edited or that holds a step you own; it uses add, update, remove or move. Give steps only you can do (decisions, credentials, purchases, manual checks, reviews) to yourself.
 - Canvas editing. Every step is a rectangle you edit on the canvas. Double-click a step (or press F2, or start typing with one selected) to edit its title in place; Enter or clicking away saves, Escape cancels. Double-click empty canvas to add a step where you clicked. A selected step gets a bar with its status, owner, add after, add sub-step and delete. Shift-click or Shift-drag selects several steps; the bar then sets their status or deletes them in one change. Cmd/Ctrl+D duplicates the selection, Cmd/Ctrl+C and Cmd/Ctrl+V copy and paste it, Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z undo and redo. Drag a step to move it in the tree, Enter adds a step after, Tab and Shift+Tab nest and un-nest.
@@ -111,6 +122,8 @@ The web viewer is also a builder: you review and edit the plan Claude drafts, th
 - Files. The page writes edits to `<session>.inbox.jsonl` next to the snapshot; the mod applies them (checked every second while the viewer is on) and answers in `<session>.ack.json`. Both stay in the snapshot folder on your machine.
 
 ### Pane
+
+![Todo List pane showing a plan tree with completed, running and blocked steps](docs/pane.png)
 
 ```
 Add CSV export
