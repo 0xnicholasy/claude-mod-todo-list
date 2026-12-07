@@ -5,7 +5,7 @@ export type PlanSource = 'plan' | 'todo' | 'task'
 export type PlanOwner = 'claude' | 'user' | 'both'
 export type PlanActor = 'claude' | 'user'
 export type ApprovalState = 'none' | 'draft' | 'approved'
-export type PlanApproval = { state: ApprovalState; approvedRev: number; approvedAt: number }
+export type PlanApproval = { state: ApprovalState; approvedRev: number; approvedAt: number; auto?: boolean }
 export type PlanNode = {
   id: string
   parentId: string | null
@@ -59,8 +59,7 @@ export type ActivityState = {
 }
 export type PlanToolState = { name: string | null; offered: boolean }
 // What the web viewer snapshot writer needs: where to write (null until session.start resolves it
-// or when the environment gives no directory), the session id, `accent` (the plugin option's accent;
-// `/todo color` is read separately), and `lastText`, the last record written without its updatedAt,
+// or when the environment gives no directory), the session id, `accent` (always the default accent), and `lastText`, the last record written without its updatedAt,
 // so an unchanged plan is not written again.
 export type SnapshotState = {
   dir: string | null
@@ -99,7 +98,7 @@ declare module 'claude-code' {
         }>
         issued: Array<{ parent: string; last: number }>
         rev: number
-        approval: { state: 'none' | 'draft' | 'approved'; approvedRev: number; approvedAt: number }
+        approval: { state: 'none' | 'draft' | 'approved'; approvedRev: number; approvedAt: number; auto?: boolean }
         structureRev?: number
         lastClaudeRev?: number
         userEdited?: boolean
@@ -117,7 +116,25 @@ declare module 'claude-code' {
       enforceSession: boolean
       approvalSession: boolean
       interactive: boolean
-      settings: { approval: boolean; openBuilder: boolean; webViewer: boolean }
+      settings: {
+        approval: boolean
+        openBuilder: boolean
+        webViewer: boolean
+        enforce: boolean
+        approvalRule: { minSteps: number; nested: boolean; parallel: boolean; userSteps: boolean }
+        autoOpenPane: boolean
+      }
+      // Overrides read from <config>/todo-list/settings.json, and the file's path (null until resolved).
+      settingsFile: {
+        path: string | null
+        values: {
+          approval?: boolean
+          approvalRule?: { minSteps: number; nested: boolean; parallel: boolean; userSteps: boolean }
+          enforce?: boolean
+          openBuilder?: boolean
+          autoOpenPane?: boolean
+        }
+      }
       // The port of the last viewer launch this session (never a login code); null before any.
       viewerAddress: { port: number } | null
       inbox: {
@@ -131,7 +148,6 @@ declare module 'claude-code' {
       }
       builderOpened: boolean
       dropShown: boolean
-      accentOverride: string | null
       firstPromptOpen: 'idle' | 'armed' | 'done'
       planTool: { name: string | null; offered: boolean }
       sentPlan: string | null

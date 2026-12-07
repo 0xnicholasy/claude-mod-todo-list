@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { ActivityState, Plan } from '../types'
 import { emptyActivity } from './activity'
-import { accentHex, browserOpener, DEFAULT_ACCENT_HEX, MAX_NODES, MAX_TEXT, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
+import { accentHex, browserOpener, DEFAULT_ACCENT_HEX, MAX_NODES, MAX_TEXT, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 
 const plan: Plan = {
@@ -13,7 +13,7 @@ const plan: Plan = {
   issued: [{ parent: '', last: 1 }], rev: 0, approval: { state: 'none', approvedRev: 0, approvedAt: 0 },
 }
 const activity: ActivityState = { ...emptyActivity(5), phase: 'tool', tool: 'Bash', subagents: ['a1'], running: [{ id: 't', tool: 'Bash' }] }
-const input: SnapshotInput = { sessionId: 's-1', cwd: '/work/app/', name: 'Fix login', startedAt: 1, updatedAt: 2, accent: 'claude', plan, activity, approvalRequired: true, canEdit: true }
+const input: SnapshotInput = { sessionId: 's-1', cwd: '/work/app/', name: 'Fix login', startedAt: 1, updatedAt: 2, accent: 'claude', plan, activity, approvalRequired: true, canEdit: true, settings: { approval: true, enforce: false, openBuilder: true, autoOpenPane: false } }
 const NODE_1 = { id: '1', parentId: null, title: 'Build', activeForm: 'Building', status: 'in_progress', parallel: true, owner: 'claude', order: 1 }
 
 test('snapshotDir prefers the config dir, falls back to HOME, and is undefined when both are empty', async () => {
@@ -52,6 +52,7 @@ test('toSnapshot keeps the plan fields the viewer draws and drops internal ones'
     approvalRequired: true,
     idle: false,
     canEdit: true,
+    settings: { approval: true, enforce: false, openBuilder: true, autoOpenPane: false },
     activity: { phase: 'tool', tool: 'Bash', subagents: ['a1'] },
   })
   expect(JSON.stringify(snap)).not.toMatch(/externalId|issued|source|running|since/)
@@ -123,6 +124,18 @@ test('viewerUrl accepts only the loopback address with a token from the last std
   expect(viewerUrl(`{"url":"http://127.0.0.1:47390/?c=${TOKEN}&x=1"}`)).toBeUndefined()
   expect(viewerUrl(`{"url":"http://127.0.0.1:47390/?c=${TOKEN}&x=1"}`)).toBeUndefined()
   expect(viewerUrl('not json')).toBeUndefined()
+})
+
+test('viewerAnswer reads a login url or a focused answer from the last stdout line and nothing else', async () => {
+  const url = `http://127.0.0.1:47390/?c=${TOKEN}`
+  expect(viewerAnswer(`{"url":"${url}"}`)).toEqual({ url })
+  expect(viewerAnswer('noise\n{"focused":true,"port":47390}\n')).toEqual({ focused: true, port: 47390 })
+  expect(viewerAnswer('{"focused":false,"port":47390}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true,"port":"47390"}')).toBeUndefined()
+  expect(viewerAnswer('{"focused":true,"port":70000}')).toBeUndefined()
+  expect(viewerAnswer('{"url":"http://evil.example/?c=abc"}')).toBeUndefined()
+  expect(viewerAnswer('not json')).toBeUndefined()
 })
 
 test('browserOpener picks open on macOS, xdg-open on Linux, and nothing elsewhere', async () => {

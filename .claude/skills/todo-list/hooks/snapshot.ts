@@ -44,9 +44,15 @@ export type Snapshot = {
   approvalRequired: boolean
   idle: boolean
   canEdit: boolean
+  settings: SnapshotSettings
   lastAck?: LastAck
   activity: { phase: ActivityPhase; tool?: string; detail?: string; subagents: string[] }
 }
+
+// The settings this session acts on (plugin options overlaid by the viewer's settings file). The
+// Settings page shows them for every key the file leaves unset, so it never shows a default the
+// session does not use.
+export type SnapshotSettings = { approval: boolean; enforce: boolean; openBuilder: boolean; autoOpenPane: boolean }
 
 export type SnapshotInput = {
   sessionId: string
@@ -61,6 +67,7 @@ export type SnapshotInput = {
   // result of the last batch applied from the inbox.
   approvalRequired: boolean
   canEdit: boolean
+  settings: SnapshotSettings
   lastAck?: LastAck | null
 }
 
@@ -182,6 +189,12 @@ export const toSnapshot = (input: SnapshotInput): Snapshot => ({
   approvalRequired: input.approvalRequired,
   idle: input.activity.phase === 'idle',
   canEdit: input.canEdit,
+  settings: {
+    approval: input.settings.approval,
+    enforce: input.settings.enforce,
+    openBuilder: input.settings.openBuilder,
+    autoOpenPane: input.settings.autoOpenPane,
+  },
   ...(input.lastAck !== undefined && input.lastAck !== null
     ? { lastAck: { seq: input.lastAck.seq, ok: input.lastAck.ok, ...(input.lastAck.error !== undefined ? { error: clip(input.lastAck.error) } : {}), ...(input.lastAck.warning !== undefined ? { warning: clip(input.lastAck.warning) } : {}) } }
     : {}),
@@ -199,6 +212,25 @@ export const viewerUrl = (stdout: string): string | undefined => {
     const parsed = JSON.parse(line) as { url?: string }
 
     return typeof parsed.url === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}\/\?c=[A-Za-z0-9_-]{20,128}$/.test(parsed.url) ? parsed.url : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export type ViewerAnswer = { url: string } | { focused: true; port: number }
+
+// What `server.mjs --ensure` printed: a login URL, or `{"focused":true,"port":N}` when it switched an
+// already open page to this session (--focus) and minted no code. Undefined for anything else.
+export const viewerAnswer = (stdout: string): ViewerAnswer | undefined => {
+  const url = viewerUrl(stdout)
+  if (url !== undefined) return { url }
+  const line = stdout.trim().split('\n').at(-1) ?? ''
+  try {
+    const parsed = JSON.parse(line) as { focused?: boolean; port?: number }
+
+    return parsed.focused === true && typeof parsed.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+      ? { focused: true, port: parsed.port }
+      : undefined
   } catch {
     return undefined
   }

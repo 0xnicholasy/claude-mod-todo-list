@@ -35,7 +35,7 @@ export const PLAN_TOOL_DESCRIPTION = [
   'A parent takes its status from its children: one leaf in_progress outside a parallel group, completed as soon as it is done; blocked or skipped with a note saying why (when a requirement is unclear, ask, and use the question as the note).',
   'Steps under a "parallel": true parent run concurrently (several Agent calls in one message).',
   'owner "user" or "both" marks steps the person does; never complete a user step.',
-  'With approval on, after writing or changing the plan end the turn and ask the person to review it in the workflow builder; do not start until approved.',
+  'When the plan tool result says the plan is waiting for the user\'s approval, end the turn and ask the person to review it in the workflow builder; do not start until approved. Otherwise carry on with the work.',
 ].join(' ')
 
 // unknown: a JSON Schema fragment is free-form JSON that the engine passes through untouched, so no narrower type exists.

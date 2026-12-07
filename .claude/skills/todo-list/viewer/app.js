@@ -33,7 +33,7 @@ import('/bounds.mjs')
     } else if (chart !== null && views.has(chart.view.sessionId)) applyView(views.get(chart.view.sessionId))
   })
   .catch(() => {})
-import { BAR_HEIGHT, dropTargetAt, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, truncate, wheelAction } from '/layout.mjs'
+import { BAR_HEIGHT, dropTargetAt, edgePath, GROUP_GLYPH_W, GROUP_HEADER, GROUP_PAD, layoutPlan, LINE_HEIGHT, OWNER_LABEL_FONT, PAD_X_LEFT, PAD_X_RIGHT, PAD_Y, planOrder, truncate, wheelAction } from '/layout.mjs'
 import {
   addAfterOp,
   addChildOp,
@@ -63,7 +63,7 @@ import {
   specOf,
   topmostIds,
 } from '/ops.mjs'
-import { resumeCommand, sessionColor, sessionLabel, sessionLink, shortId } from '/sessions.mjs'
+import { defaultSession, listedSessions, resumeCommand, sessionColor, sessionLabel, sessionLink, shortId } from '/sessions.mjs'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const MIN_ZOOM = 0.2
@@ -227,18 +227,24 @@ const hashId = () => {
   }
 }
 
-// The session in the hash. With no hash the first one is selected and written into the hash at once,
-// so a later update never switches the chart. A hash that names nothing falls back to the first
-// without being overwritten.
+// The session in the hash. With no hash the first live one is selected and written into the hash at
+// once, so a later update never switches the chart. A hash that names nothing falls back to the first
+// live one without being overwritten. With nothing live and no hash, nothing is selected: inactive and
+// ended sessions are drawn only when the person picks one.
 const selectedSession = () => {
   const wanted = hashId()
   const found = sessions.find(session => session.sessionId === wanted)
   if (found) return found
-  const first = sessions[0]
+  const first = defaultSession(sessions)
   if (first && location.hash === '') history.replaceState(null, '', `#${encodeURIComponent(first.sessionId)}`)
 
   return first
 }
+
+// Inactive and ended sessions are hidden from the list until the person opens them with the toggle.
+// Kept for the page's life only, so every new page starts with only the live sessions.
+let showInactive = false
+const listed = () => listedSessions(sessions, showInactive, selectedSession()?.sessionId ?? '')
 
 // ---- edits: what the person changed and the server has not shown back yet
 
@@ -467,6 +473,7 @@ const ICONS = {
   trash: 'M3.5 4.5h9 M6.5 4.5V3h3v1.5 M5 4.5l.5 8.5h5l.5-8.5',
   send: 'M8 12.5V3.5 M4 7.5l4-4 4 4',
   check: 'M2.5 6.5l2.5 2.5 4.5-5',
+  settings: 'M3 5h6 M12 5h1 M3 11h1 M7 11h6 M10.5 3.5v3 M5.5 9.5v3',
   help: 'M6 6.2a2 2 0 1 1 3 1.7c-.7.4-1 .8-1 1.6 M8 11.8v.4',
   link: 'M7 9a2.5 2.5 0 0 0 3.5 0l2-2a2.5 2.5 0 0 0-3.5-3.5l-.8.8 M9 7a2.5 2.5 0 0 0-3.5 0l-2 2a2.5 2.5 0 0 0 3.5 3.5l.8-.8',
 }
@@ -516,6 +523,20 @@ const applyView = view => {
   viewportEl?.setAttribute('transform', `translate(${next.x} ${next.y}) scale(${next.k})`)
   placeSelBar()
 }
+
+// The room a plan is laid out for: the canvas as fitView fills it, measured as if the inspector were
+// closed, so opening it does not re-wrap the columns and move steps under the cursor.
+const planRoom = () => {
+  const { width, height } = chartEl.getBoundingClientRect()
+  // A narrow window lays the inspector over the canvas (position: fixed) rather than beside it.
+  const beside = !inspectorEl.hidden && getComputedStyle(inspectorEl).position !== 'fixed'
+  const inspector = beside ? inspectorEl.getBoundingClientRect().width : 0
+
+  return { width: width + inspector - FIT_PADDING * 2, height: height - FIT_PADDING * 2 - (composerEl.hidden ? 0 : COMPOSER_RESERVE) }
+}
+
+// The column breaks each session's plan was last drawn with: a saved view is kept only while they hold.
+const drawnBreaks = new Map()
 
 // Scales the chart to fill the canvas with FIT_PADDING around it, never past 1x or under `floor` (FIT_MIN by default).
 const fitView = (layout, sessionId, floor = FIT_MIN) => {
@@ -1003,7 +1024,7 @@ const drawChart = view => {
 
     return
   }
-  const layout = layoutPlan(view.plan.nodes, measure)
+  const layout = layoutPlan(view.plan.nodes, measure, planRoom())
   const byId = new Map(view.plan.nodes.map(node => [node.id, node]))
   const boxes = new Map(layout.boxes.map(box => [box.id, box]))
   chart = { view, layout, byId, boxes }
@@ -1020,10 +1041,7 @@ const drawChart = view => {
   viewportEl = svg('g')
   viewportEl.append(drawFrame(view, layout))
   for (const box of layout.boxes.filter(b => b.kind === 'group')) viewportEl.append(drawGroup(box, byId.get(box.id)))
-  for (const edge of layout.edges) {
-    const d = edge.points.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x} ${y}`).join(' ')
-    viewportEl.append(svg('path', { class: 'edge', d, 'marker-end': 'url(#arrow)' }))
-  }
+  for (const edge of layout.edges) viewportEl.append(svg('path', { class: 'edge', d: edgePath(edge.points), 'marker-end': 'url(#arrow)' }))
   for (const b of layout.bars) viewportEl.append(svg('rect', { class: 'bar-node', x: b.x, y: b.y, width: b.w, height: BAR_HEIGHT, rx: 1.5 }))
   for (const box of layout.boxes.filter(b => b.kind === 'step')) {
     const node = byId.get(box.id)
@@ -1042,7 +1060,10 @@ const drawChart = view => {
   }
   svgEl.append(defs, viewportEl)
   chartEl.append(svgEl)
-  if (!views.has(view.sessionId)) fitView(layout, view.sessionId)
+  // A plan that re-wrapped into other columns is fitted again, unless the person moved the view.
+  const rewrapped = drawnBreaks.has(view.sessionId) && drawnBreaks.get(view.sessionId) !== layout.breaks && !touched.has(view.sessionId)
+  drawnBreaks.set(view.sessionId, layout.breaks)
+  if (!views.has(view.sessionId) || rewrapped) fitView(layout, view.sessionId)
   else applyView(views.get(view.sessionId))
   currentFit = floor => fitView(layout, view.sessionId, floor)
   attachInteraction(view, layout)
@@ -1688,6 +1709,7 @@ const openHelp = () => {
 
 const addHelpButton = bar => {
   if (keys === null || bar.querySelector('.help-btn') !== null) return
+  if (bar.querySelector('.settings-btn') === null) bar.append(iconButton(ICONS.settings, 'Settings', 'icon-btn settings-btn', openSettings))
   const node = iconButton(ICONS.help, 'Help', 'icon-btn help-btn', openHelp)
   node.title = withKey('Help', 'help')
   bar.append(node)
@@ -1783,6 +1805,159 @@ const buildHelp = () => {
   return dialog
 }
 
+// ---- settings panel: <config>/todo-list/settings.json through GET and POST /api/settings
+
+const SETTINGS_SAVE_DELAY_MS = 450
+let settingsDialog = null
+
+// What a session acts on: the file's values, else the open session's own (its plugin options), else
+// the defaults. Only the file's keys and the ones changed here are saved, so opening the panel never
+// pins a plugin option into the file.
+const effectiveSettings = (reply, session) => ({
+  ...reply.defaults,
+  ...(session?.settings ?? {}),
+  ...reply.settings,
+  approvalRule: { ...reply.defaults.approvalRule, ...reply.settings.approvalRule },
+})
+
+const settingToggle = (label, checked, onChange) => {
+  const row = el('label', 'set-row')
+  const input = el('input', 'set-switch')
+  input.type = 'checkbox'
+  input.checked = checked
+  input.addEventListener('change', () => onChange(input.checked))
+  row.append(el('span', 'set-label', label), input)
+
+  return { row, input }
+}
+
+const buildSettings = () => {
+  const dialog = el('dialog', 'help settings')
+  dialog.setAttribute('aria-label', 'Settings')
+  const box = el('div', 'help-box')
+  const top = el('div', 'help-top')
+  top.append(el('h2', 'help-heading', 'Settings'), iconButton(ICONS.remove, 'Close', 'icon-btn', () => dialog.close()))
+  const form = el('div', 'set-form')
+  const status = el('p', 'set-status')
+  status.setAttribute('role', 'status')
+  const note = el('p', 'set-note', 'Applies to running sessions at their next prompt.')
+  box.append(top, form, status, note)
+  dialog.append(box)
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close()
+  })
+  dialog.formEl = form
+  dialog.statusEl = status
+
+  return dialog
+}
+
+const fillSettings = dialog => {
+  const form = dialog.formEl
+  const status = dialog.statusEl
+  let timer = null
+  let saving = Promise.resolve()
+  let values = null
+  // The keys the file holds plus the ones changed here: the only ones sent.
+  let stored = {}
+  const say = (text, failed = false) => {
+    status.textContent = text
+    status.classList.toggle('set-error', failed)
+  }
+  const send = () => {
+    timer = null
+    const body = JSON.parse(JSON.stringify(stored))
+    saving = saving.then(async () => {
+      try {
+        await postAction('/api/settings', body)
+        say('Saved')
+      } catch (error) {
+        say(`Not saved: ${error.message}`, true)
+      }
+    })
+  }
+  const save = immediate => {
+    say('')
+    if (timer !== null) clearTimeout(timer)
+    if (immediate) send()
+    else timer = setTimeout(send, SETTINGS_SAVE_DELAY_MS)
+  }
+  // Closing flushes a number still waiting to be saved.
+  dialog.addEventListener('close', () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      send()
+    }
+  })
+  const setting = (label, key, rule) => {
+    const holder = rule ? values.approvalRule : values
+    return settingToggle(label, holder[key], checked => {
+      holder[key] = checked
+      if (rule) stored.approvalRule = { ...values.approvalRule }
+      else stored[key] = checked
+      refresh()
+      save(true)
+    })
+  }
+  let dependents = []
+  const refresh = () => {
+    for (const item of dependents) item.disabled = !values.approval
+  }
+  const draw = reply => {
+    values = effectiveSettings(reply, selectedSession())
+    stored = JSON.parse(JSON.stringify(reply.settings))
+    form.replaceChildren()
+    const wait = setting('Wait for approval', 'approval', false)
+    const stepsRow = el('label', 'set-row')
+    const steps = el('input', 'set-number')
+    steps.type = 'number'
+    steps.min = '0'
+    steps.max = '50'
+    steps.step = '1'
+    steps.value = String(values.approvalRule.minSteps)
+    steps.setAttribute('aria-label', 'Minimum steps, 0 means always')
+    steps.addEventListener('input', () => {
+      const n = Number(steps.value)
+      if (steps.value === '' || !Number.isFinite(n)) return
+      values.approvalRule.minSteps = Math.min(50, Math.max(0, Math.trunc(n)))
+      stored.approvalRule = { ...values.approvalRule }
+      save(false)
+    })
+    steps.addEventListener('change', () => {
+      steps.value = String(values.approvalRule.minSteps)
+    })
+    stepsRow.append(el('span', 'set-label', 'Only when the plan has at least this many steps (0 = always)'), steps)
+    const nested = setting('or has nested steps', 'nested', true)
+    const parallel = setting('or has parallel steps', 'parallel', true)
+    const mine = setting('or has steps owned by you', 'userSteps', true)
+    const group = el('div', 'set-group')
+    group.append(stepsRow, nested.row, parallel.row, mine.row)
+    dependents = [steps, nested.input, parallel.input, mine.input]
+    const enforce = setting('Require a plan before Claude changes files', 'enforce', false)
+    const builder = setting('Open the builder when a plan needs approval', 'openBuilder', false)
+    const pane = setting('Open the pane at session start', 'autoOpenPane', false)
+    form.append(wait.row, group, enforce.row, builder.row, pane.row)
+    refresh()
+  }
+  fetch('/api/settings')
+    .then(async response => {
+      if (!response.ok) throw new Error(`The viewer answered ${response.status}`)
+      draw(await response.json())
+    })
+    .catch(error => {
+      form.replaceChildren()
+      say(`Could not load the settings: ${error.message}`, true)
+    })
+}
+
+const openSettings = () => {
+  if (settingsDialog !== null) settingsDialog.remove()
+  settingsDialog = buildSettings()
+  document.body.append(settingsDialog)
+  settingsDialog.showModal()
+  fillSettings(settingsDialog)
+}
+
 const focusCanvas = () => (chainShown ? chartEl.querySelector('svg[tabindex]') : svgEl)?.focus({ preventScroll: true })
 
 const isComposing = event => event.isComposing || event.keyCode === 229
@@ -1830,10 +2005,11 @@ const runShortcut = (event, inField) => {
     return acted()
   }
   if (id === 'session-prev' || id === 'session-next') {
-    if (sessions.length === 0) return false
-    const at = sessions.indexOf(selectedSession())
-    const next = Math.min(sessions.length - 1, Math.max(0, at + (id === 'session-next' ? 1 : -1)))
-    if (next !== at) location.hash = encodeURIComponent(sessions[next].sessionId)
+    const { shown } = listed()
+    if (shown.length === 0) return false
+    const at = shown.indexOf(selectedSession())
+    const next = Math.min(shown.length - 1, Math.max(0, at + (id === 'session-next' ? 1 : -1)))
+    if (next !== at) location.hash = encodeURIComponent(shown[next].sessionId)
 
     return acted()
   }
@@ -1919,7 +2095,7 @@ document.addEventListener('keydown', event => {
   const onCanvas = target === document.body || target === svgEl
   if (inField || modifier || event.altKey || !onCanvas) return
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    const ordered = [...chart.layout.boxes].sort((a, b) => a.y - b.y || a.x - b.x)
+    const ordered = planOrder(chart.layout).map(id => chart.boxes.get(id)).filter(box => box !== undefined)
     if (ordered.length === 0) return
     event.preventDefault()
     const at = ordered.findIndex(box => box.id === selectedId)
@@ -2574,7 +2750,7 @@ const renderList = () => {
   const restore = key => listEl.querySelector(`[data-focus-key="${CSS.escape(key)}"]`)
   let target = restore(focusKey)
   if (!target && (focusKey === 'clear-keep' || focusKey === 'clear-yes')) target = restore('clear')
-  if (!target && focusKey.startsWith('remove:')) target = listEl.querySelector('.item')
+  if (!target && (focusKey.startsWith('remove:') || focusKey.startsWith('item:'))) target = listEl.querySelector('.item.selected') ?? listEl.querySelector('.item')
   target?.focus({ preventScroll: true })
 }
 
@@ -2592,17 +2768,27 @@ const renderListRows = () => {
   }
   const current = selectedSession()
   const now = Date.now()
+  const { shown, hidden, more } = listed()
+  if (hidden === 0) showInactive = false
+  // Clear removes every ended session, so it is offered only while all of them are listed.
   const endedCount = sessions.filter(session => session.state === 'ended').length
-  if (endedCount === 0) confirmClear = false
+  const clearable = showInactive && endedCount > 0
+  if (!clearable) confirmClear = false
+  if (!shown.some(session => session.state === 'live')) listEl.append(el('div', 'empty', 'No active sessions.'))
   let group = null
-  for (const session of sessions) {
+  let toggled = false
+  for (const session of shown) {
     const label = STATE_LABELS[session.state] ?? 'Ended'
     const ended = session.state === 'ended'
+    if (session.state !== 'live' && !toggled) {
+      toggled = true
+      if (showInactive || more > 0) listEl.append(inactiveToggle(more))
+    }
     if (label !== group) {
       group = label
       const head = el('div', 'list-head')
       head.append(el('span', '', label))
-      if (ended) head.append(...clearEndedControls(endedCount))
+      if (ended && clearable) head.append(...clearEndedControls(endedCount))
       listEl.append(head)
     }
     const { done, total } = progressOf(session)
@@ -2632,6 +2818,21 @@ const renderListRows = () => {
     }
     listEl.append(wrap)
   }
+  if (!toggled && more > 0) listEl.append(inactiveToggle(more))
+}
+
+const inactiveToggle = count => {
+  const row = el('div', 'list-head list-toggle')
+  const toggle = button(showInactive ? 'Hide inactive' : `Show ${count} inactive`, 'list-action', () => {
+    showInactive = !showInactive
+    confirmClear = false
+    renderList()
+  })
+  toggle.dataset.focusKey = 'toggle-inactive'
+  toggle.setAttribute('aria-expanded', String(showInactive))
+  row.append(toggle)
+
+  return row
 }
 
 const clearEndedControls = count => {
@@ -2661,9 +2862,9 @@ const clearEndedControls = count => {
 }
 
 // A POST the server guards with the login cookie, Origin and the CSRF token; retried once with a fresh token.
-const postAction = async path => {
+const postAction = async (path, body = {}) => {
   const attempt = async force =>
-    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TLV-CSRF': await csrf(force) }, body: '{}' })
+    fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TLV-CSRF': await csrf(force) }, body: JSON.stringify(body) })
   let response = await attempt(false)
   if (response.status === 403) response = await attempt(true)
   const reply = await response.json().catch(() => ({}))
@@ -2679,6 +2880,7 @@ const forget = ids => {
     edits.delete(id)
     views.delete(id)
     touched.delete(id)
+    drawnBreaks.delete(id)
   }
   if (ids.has(hashId())) history.replaceState(null, '', location.pathname)
   render()
@@ -2744,7 +2946,10 @@ const render = () => {
   // The chain view keeps its own canvas: the plan chart is left alone while it is shown.
   if (view && chainActive(view.sessionId)) return renderChain(view)
   if (chainShown) leaveChain()
-  const json = view ? JSON.stringify(view) : null
+  // With no session to draw, the key is which empty message shows, so the first render and a switch
+  // between "no sessions" and "none active" both draw it.
+  const emptyText = sessions.length === 0 ? 'No sessions yet. Start Claude Code with the todo-list mod.' : 'No active sessions.'
+  const json = view ? JSON.stringify(view) : `empty:${emptyText}`
   const id = view ? view.sessionId : null
   if (id === drawnId && json === drawnJson) {
     if (view) {
@@ -2778,7 +2983,7 @@ const render = () => {
     selBarEl = null
     composerEl.replaceChildren()
     composerEl.hidden = true
-    chartEl.replaceChildren(el('div', 'empty', 'No sessions yet. Start Claude Code with the todo-list mod.'))
+    chartEl.replaceChildren(el('div', 'empty', emptyText))
     renderInspector()
 
     return
@@ -2804,6 +3009,7 @@ const setSessions = list => {
     if (!sessions.some(session => session.sessionId === id)) {
       views.delete(id)
       touched.delete(id)
+      drawnBreaks.delete(id)
     }
   }
   for (const id of [...chainData.keys(), ...chainUi.keys(), ...chainSeq.keys()]) {
@@ -2819,8 +3025,53 @@ const setSessions = list => {
   render()
 }
 
+// A page cannot raise its own tab or window, so while it is not the focused window (a background tab,
+// or a browser window behind the terminal) it flashes its title until the person looks at it.
+let flashTimer = null
+const flashTitle = () => {
+  if (flashTimer !== null || document.hasFocus()) return
+  const normal = document.title
+  let alt = false
+  const stop = () => {
+    clearInterval(flashTimer)
+    flashTimer = null
+    document.title = normal
+    document.removeEventListener('visibilitychange', onShown)
+    window.removeEventListener('focus', onShown)
+  }
+  const onShown = () => {
+    if (!document.hidden && document.hasFocus()) stop()
+  }
+  flashTimer = setInterval(() => {
+    alt = !alt
+    document.title = alt ? 'Plan ready' : normal
+  }, 1000)
+  document.addEventListener('visibilitychange', onShown)
+  window.addEventListener('focus', onShown)
+}
+
+// `ensure --focus` switched this page to a session. The list shows the open session even when the
+// inactive ones are hidden, so selecting it through the hash is enough.
+// The event's nonce is sent back so the server knows a live page took it; without that confirmation
+// the plugin opens a new tab instead.
+const focusSession = (id, nonce) => {
+  if (typeof id !== 'string' || id === '') return
+  location.hash = encodeURIComponent(id)
+  window.focus()
+  flashTitle()
+  if (typeof nonce === 'string') postAction('/api/focus-ack', { nonce }).catch(() => undefined)
+}
+
 const connect = () => {
   const source = new EventSource('/events')
+  source.addEventListener('focus', event => {
+    try {
+      const data = JSON.parse(event.data)
+      focusSession(data.session, data.nonce)
+    } catch {
+      // A malformed event is ignored.
+    }
+  })
   source.addEventListener('sessions', event => {
     try {
       setSessions(JSON.parse(event.data))
@@ -2887,6 +3138,13 @@ new ResizeObserver(() => {
   }
   if (chart === null || dragging) return
   const id = chart.view.sessionId
+  // A wider or shorter canvas can fit the plan better in other columns: draw it again, not mid-edit.
+  if (editing === null && layoutPlan(chart.view.plan.nodes, measure, planRoom()).breaks !== chart.layout.breaks) {
+    drawnJson = null
+    render()
+
+    return
+  }
   // A view the person moved is kept, only pulled back inside the new canvas; not while a title is being
   // typed, since applyView closes the editor (a touch keyboard resizes the canvas as it opens).
   if (touched.has(id)) {

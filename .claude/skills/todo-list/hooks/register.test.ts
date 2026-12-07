@@ -909,6 +909,9 @@ test('gate: /todo off allows Edit and /todo on re-arms the gate', async ($, on) 
 
 test('gate: emptying a plan that waits for approval does not let Edit through', async ($, on) => {
   await gateSetup($, on)
+  // The settings file makes every plan wait, so a one-step plan is a draft.
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  disk['/cfg/todo-list/settings.json'] = '{"approvalRule":{"minSteps":0}}'
   await $.turn.start({ text: 'edit a file', turnId: 't1' })
   await $.tool.call({ tool: TOOL, op: 'set', title: 'T', nodes: [{ title: 'A' }] })
   expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
@@ -1249,75 +1252,15 @@ const drawPane = async ($: Engine, bodyColumns = 60, bodyRows = 20): Promise<str
 }
 const STARTED = { tool: TOOL, op: 'update', updates: [{ id: '1.1', status: 'in_progress' }] }
 
-test('/todo color sets a session accent that the pane uses, and /todo color reset clears it', async ($, on) => {
+test('an accentColor option or a saved accent from an older version loads without error and the pane keeps the default', { options: { accentColor: 'green' } }, async ($, on) => {
   setup(on)
-  fakeStore(on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect(await drawPane($)).toContain(DEFAULT_COLOR)
-  const set = await $.command.run(todo('color magenta'))
-  expect(set.text).toBe('Accent color set to magenta. Saved for future sessions.')
-  const magenta = await drawPane($)
-  expect(magenta).toContain('"color":"magenta"')
-  expect(magenta).not.toContain(DEFAULT_COLOR)
-  const hex = await $.command.run(todo('color #c084fc'))
-  expect(hex.text).toBe('Accent color set to #c084fc. Saved for future sessions.')
-  expect(await drawPane($)).toContain('"color":"#c084fc"')
-  const reset = await $.command.run(todo('color reset'))
-  expect(reset.text).toBe('Accent color reset. The saved color is cleared for future sessions.')
-  expect(await drawPane($)).toContain(DEFAULT_COLOR)
-})
-
-test('/todo color with no value shows usage and keeps the accent', async ($, on) => {
-  setup(on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect((await $.command.run(todo('color'))).text).toContain('Usage: /todo')
-  expect(await drawPane($)).toContain(DEFAULT_COLOR)
-})
-
-test('/todo color orange is rejected as unknown and keeps the accent', async ($, on) => {
-  setup(on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  for (const bad of ['orange', '#12', 'two words', 'red;rm', '#gggggg']) {
-    expect((await $.command.run(todo(`color ${bad}`))).text).toContain(`Unknown color "${bad}"`)
-  }
-  expect((await $.command.run(todo('color orange'))).text).toContain('For orange, try claude.')
-  const out = await drawPane($)
-  expect(out).toContain(DEFAULT_COLOR)
-  expect(out).not.toContain('"color":"orange"')
-})
-
-test('/todo color stores the canonical spelling', async ($, on) => {
-  setup(on)
-  fakeStore(on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect((await $.command.run(todo('color RedBright'))).text).toBe('Accent color set to redBright. Saved for future sessions.')
-  expect(await drawPane($)).toContain('"color":"redBright"')
-})
-
-test('the accentColor plugin option is the accent, and a session override wins over it', { options: { accentColor: 'green' } }, async ($, on) => {
-  setup(on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  const configured = await drawPane($)
-  expect(configured).toContain('"color":"green"')
-  expect(configured).not.toContain(DEFAULT_COLOR)
-  await $.command.run(todo('color magenta'))
-  expect(await drawPane($)).toContain('"color":"magenta"')
-  await $.command.run(todo('color reset'))
-  expect(await drawPane($)).toContain('"color":"green"')
-})
-
-test('an invalid accentColor plugin option falls back to the default', { options: { accentColor: 'red;rm' } }, async ($, on) => {
-  setup(on)
+  fakeStore(on, { accentColor: 'magenta' })
   await $.tool.call(SET)
   await $.tool.call(STARTED)
   const out = await drawPane($)
   expect(out).toContain(DEFAULT_COLOR)
-  expect(out).not.toContain('red;rm')
+  expect(out).not.toContain('"color":"green"')
+  expect(out).not.toContain('"color":"magenta"')
 })
 
 test('a pane with few body rows keeps the current step in view and counts what it hides', async ($, on) => {
@@ -1429,57 +1372,6 @@ const startSession = async ($: Engine, on: On): Promise<void> => {
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', isInteractive: false, surface: 'terminal' })
 }
-
-test('/todo color is saved to the store and /todo color reset deletes it', async ($, on) => {
-  setup(on)
-  const writes = fakeStore(on)
-  const set = await $.command.run(todo('color magenta'))
-  expect(set.text).toContain('Saved for future sessions')
-  const reset = await $.command.run(todo('color reset'))
-  expect(reset.text).toContain('cleared for future sessions')
-  expect(writes).toEqual(['set accentColor=magenta', 'delete accentColor'])
-})
-
-test('a saved accent is applied at session start and beats the plugin option', { options: { accentColor: 'green' } }, async ($, on) => {
-  setup(on)
-  fakeStore(on, { accentColor: 'magenta' })
-  await startSession($, on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect(await drawPane($)).toContain('"color":"magenta"')
-})
-
-test('an invalid saved accent is ignored at session start', { options: { accentColor: 'green' } }, async ($, on) => {
-  setup(on)
-  fakeStore(on, { accentColor: 'red;rm' })
-  await startSession($, on)
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect(await drawPane($)).toContain('"color":"green"')
-})
-
-test('a failing store write keeps the session color and says it is session only', async ($, on) => {
-  setup(on)
-  on('store.set', async () => {
-    throw new Error('disk full')
-  })
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  const set = await $.command.run(todo('color magenta'))
-  expect(set.text).toContain('this session only')
-  expect(await drawPane($)).toContain('"color":"magenta"')
-})
-
-test('a saved accent is reapplied at the first turn after /clear resets the atoms', async ($, on) => {
-  setup(on)
-  fakeStore(on, { accentColor: 'magenta' })
-  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
-  await $.tool.call(SET)
-  await $.tool.call(STARTED)
-  expect(await drawPane($)).toContain(DEFAULT_COLOR)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  expect(await drawPane($)).toContain('"color":"magenta"')
-})
 
 // The web viewer: the snapshot writer, the pane opt-in and /todo web.
 const startInteractive = async ($: Engine, on: On): Promise<string[]> => {
@@ -1740,6 +1632,69 @@ test('the pane footer is not drawn when webViewer is off', { options: { webViewe
   expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
 })
 
+test('the pane footer starts with Approve while a plan waits, and drops it once approved', async ($, on) => {
+  const rec = recordPress(on)
+  setup(on)
+  await startInteractive($, on)
+  await $.tool.call(SET)
+  // Unfocused, Enter on an empty prompt approves: the item names Enter and carries no hotkey.
+  const idle = await mountPane($, 20, {}, false)
+  const approve = await idle.find({ key: 'viewer-approve' })
+  expect(approve?.props.hotkey).toBeUndefined()
+  expect(JSON.stringify(await idle.drawn())).toContain('Enter')
+  await idle.press({ key: 'viewer-approve' })
+  expect(rec.toasts).toContain('Plan approved (rev 1).')
+  await idle.unmount()
+  const after = await mountPane($, 20, {}, false)
+  expect(await after.find({ key: 'viewer-approve' })).toBeUndefined()
+  expect(await after.find({ key: 'viewer-open' })).toBeDefined()
+  await after.unmount()
+  // Focused, Enter presses the focused button, so the item is the hotkey `a`.
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Next', nodes: [{ title: 'A', owner: 'user' }] })
+  const focused = await mountPane($, 20, {}, true)
+  expect((await focused.find({ key: 'viewer-approve' }))?.props.hotkey).toBe('a')
+})
+
+test('the Approve item shows with the web viewer off, and a plan that is not waiting shows none', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  await startInteractive($, on)
+  const empty = await mountPane($)
+  expect(await empty.find({ key: 'viewer-approve' })).toBeUndefined()
+  await empty.unmount()
+  await $.tool.call(SET)
+  const ui = await mountPane($)
+  expect(await ui.find({ key: 'viewer-approve' })).toBeDefined()
+  expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
+})
+
+test('Open asks the server to focus an open viewer tab and then does not open a new one', async ($, on) => {
+  const rec = recordPress(on)
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  runResult = ran(0, '{"focused":true,"port":47390}\n')
+  const ui = await mountPane($, 20, {}, false)
+  await ui.press({ key: 'viewer-open' })
+  const started = commands.find(c => c[0] === 'node')
+  expect(started?.slice(2, 4)).toEqual(['--ensure', '--dir'])
+  expect(started?.[started.indexOf('--focus') + 1]).toBe('sess-1')
+  expect(commands.some(c => c[0] === 'open')).toBe(false)
+  expect(rec.toasts).toEqual(['Showing this session in your open viewer tab.'])
+  expect((await $.command.run(todo('web'))).text).toBe('Showing this session in your open viewer tab.')
+})
+
+test('Copy and /todo c never pass --focus, so they mint a fresh link', async ($, on) => {
+  recordPress(on)
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  await $.command.run(todo('copy'))
+  const started = commands.filter(c => c[0] === 'node')
+  expect(started).toHaveLength(1)
+  expect(started[0]).not.toContain('--focus')
+})
+
 test('overlapping snapshot writes and the tombstone settle on the tombstone with the latest plan', async ($, on) => {
   setup(on)
   env = { CLAUDE_CONFIG_DIR: '/cfg' }
@@ -1773,18 +1728,18 @@ test('the pane footer names the key that works where the keyboard is', async ($,
   setup(on)
   await $.tool.call(SET)
   // A hotkey presses only while the pane holds focus: focused, the footer draws `w: Open`; from the
-  // prompt it draws the chord the ui.key hook takes, `ctrl+x w: Open`, and carries no hotkey.
+  // prompt it draws the command that does the same, `/todo w: Open`, and carries no hotkey.
   const focused = await mountPane($, 20, {}, true)
   const open = await focused.find({ key: 'viewer-open' })
   expect(open?.props.plain).toBe(true)
   expect(open?.props.hotkey).toBe('w')
-  expect(JSON.stringify(await focused.drawn())).not.toContain('ctrl+x w')
+  expect(JSON.stringify(await focused.drawn())).not.toContain('/todo w')
   await focused.unmount()
   const unfocused = await mountPane($, 20, {}, false)
   const idle = await unfocused.find({ key: 'viewer-open' })
   expect(idle?.props.plain).toBe(true)
   expect(idle?.props.hotkey).toBeUndefined()
-  expect(JSON.stringify(await unfocused.drawn())).toContain('ctrl+x w')
+  expect(JSON.stringify(await unfocused.drawn())).toContain('/todo w')
 })
 
 test('the unfocused footer Open button still presses, as a click does', async ($, on) => {
@@ -1795,8 +1750,47 @@ test('the unfocused footer Open button still presses, as a click does', async ($
   const ui = await mountPane($, 20, {}, false)
   await ui.press({ key: 'viewer-open' })
   expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
-  // The port is known now, so Copy is drawn too, naming its chord while unfocused.
+  // The port is known now, so Copy is drawn too, naming its command while unfocused.
   const copy = await ui.find({ key: 'viewer-copy' })
   expect(copy?.props.hotkey).toBeUndefined()
-  expect(JSON.stringify(await ui.drawn())).toContain('ctrl+x c')
+  expect(JSON.stringify(await ui.drawn())).toContain('/todo c')
+})
+
+// ---- the approval rule and the settings file, end to end -------------------------------------
+
+test('a small plan does not deny Edit, a big one does, and the settings file changes the rule at the next plan change', async ($, on) => {
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  const small = await $.tool.call({ tool: TOOL, op: 'set', title: 'Small', nodes: [{ title: 'A' }, { title: 'B' }] })
+  expect(String(small.result)).toContain('needs no approval')
+  expect(String(small.result)).not.toContain('waiting for the user')
+  expect((await $.tool.call(EDIT)).deny).toBeUndefined()
+  const five = Array.from({ length: 5 }, (_, i) => ({ title: `Step ${i + 1}` }))
+  const big = await $.tool.call({ tool: TOOL, op: 'set', title: 'Big', nodes: five })
+  expect(String(big.result)).toContain("waiting for the user's approval")
+  expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
+  // The file raises the threshold to 8 steps: the next change of the same plan no longer waits.
+  disk['/cfg/todo-list/settings.json'] = '{"approvalRule":{"minSteps":8}}'
+  const again = await $.tool.call({ tool: TOOL, op: 'set', title: 'Big again', nodes: five })
+  expect(String(again.result)).toContain('needs no approval')
+  expect((await $.tool.call(EDIT)).deny).toBeUndefined()
+})
+
+test('settings file overrides: enforce off lets Edit through, a broken file or a removed file falls back to the options', async ($, on) => {
+  await gateSetup($, on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  disk['/cfg/todo-list/settings.json'] = '{"enforce":false}'
+  await $.turn.start({ text: 'edit a file', turnId: 't1' })
+  expect((await $.tool.call(EDIT)).deny).toBeUndefined()
+  disk['/cfg/todo-list/settings.json'] = '{not json'
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(String((await $.tool.call(EDIT)).deny)).toContain('plan')
+  disk['/cfg/todo-list/settings.json'] = '{"enforce":false}'
+  await $.turn.start({ text: 'once more', turnId: 't3' })
+  expect((await $.tool.call(EDIT)).deny).toBeUndefined()
+  // A removed file means no overrides: the plugin option (enforce on) applies again.
+  delete disk['/cfg/todo-list/settings.json']
+  await $.turn.start({ text: 'last', turnId: 't4' })
+  expect(String((await $.tool.call(EDIT)).deny)).toContain('plan')
 })
