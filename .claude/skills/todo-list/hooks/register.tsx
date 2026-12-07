@@ -27,7 +27,7 @@ import {
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
 import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
-import { effectiveSettings, guardsTurnedOff, parseSettingsFile, settingsFilePath, settingsOffText } from './settings-file'
+import { effectiveSettings, guardsWeakened, parseSettingsFile, settingsFilePath, weakenedText } from './settings-file'
 import type { EffectiveSettings, SettingsOverlay } from './settings-file'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer } from './snapshot'
 import type { ViewerAnswer } from './snapshot'
@@ -176,7 +176,7 @@ async function syncSettings($: EngineInterface, wanted: Settings): Promise<void>
 // before a plan change decides approval, not on every tool call. Read only while the web viewer is on:
 // the page is the only place to see and change the file, and the gate that keeps Claude's tools out of
 // the viewer folder knows that folder only from the snapshot dir. A read that newly turns approval or
-// enforcement off shows a toast, so a changed file never weakens a guard silently.
+// enforcement off, or loosens the approval rule, shows a toast, so a changed file never weakens a guard silently.
 async function loadSettingsFile($: EngineInterface, webViewer: boolean): Promise<void> {
   if (!webViewer) return
   try {
@@ -190,8 +190,8 @@ async function loadSettingsFile($: EngineInterface, webViewer: boolean): Promise
     const values = (await $.fs.exists(path)) ? parseSettingsFile(await $.fs.read(path)) : {}
     const wasPath = path
     await update($, settingsFile, cur => (cur.path === wasPath && JSON.stringify(cur.values) === JSON.stringify(values) ? cur : { path: wasPath, values }))
-    const off = guardsTurnedOff(before.values, values)
-    if (off.length > 0) $.ui.toast(settingsOffText(off))
+    const weakened = guardsWeakened(before.values, values)
+    if (weakened.length > 0) $.ui.toast(weakenedText(weakened))
   } catch (error) {
     $.ui.log(`todo-list: settings file read failed ${String(error)}`, { to: 'debug' })
   }
