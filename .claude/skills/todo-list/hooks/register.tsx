@@ -30,8 +30,8 @@ import { clean } from './sanitize'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerUrl } from './snapshot'
 import type { SnapshotInput } from './snapshot'
 import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
-import { APPROVE_CHORD, APPROVE_SUGGESTION, ARGUMENT_HINT, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
-import { chordAction, COPIED_TEXT, copyFailedText, COPY_CHORD, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_CHORD, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
+import { APPROVE_SUGGESTION, approvesOnEnter, ARGUMENT_HINT, isPlainSubmit, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
+import { COPIED_TEXT, copyFailedText, COPY_COMMAND, COPY_HOTKEY, COPY_LABEL, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_COMMAND, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
 
 // D4: the registered name is `mcp__<plugin>__<name>`, confirmed by the T01 spike (Q1).
@@ -398,6 +398,16 @@ async function openWebViewer($: EngineInterface, enabled: boolean): Promise<stri
   return (await launchViewer($, enabled)).text
 }
 
+// `/todo copy`: the Copy button from the prompt, answering in the command's own reply.
+async function copyViewerLink($: EngineInterface, enabled: boolean): Promise<string> {
+  if (!enabled) return 'The web viewer is off. Turn on the webViewer option to use /todo copy.'
+  const started = await startViewer($)
+  if ('error' in started) return started.error
+  const copied = await $.ui.copy({ text: started.url, surface: 'terminal' })
+
+  return copied.isCopied ? COPIED_TEXT : copyFailedText(copied.reason)
+}
+
 // Feeds one event to the activity reducer and redraws the status line. Top-level function
 // declaration because `$` is passed to it (plugin validate rule).
 async function applyActivity($: EngineInterface, event: ActivityEvent): Promise<void> {
@@ -464,6 +474,7 @@ async function runTodoCommand(
 ): Promise<{ text: string }> {
   const action = parseTodoArgs(args)
   if (action.kind === 'web') return { text: await openWebViewer($, webViewer) }
+  if (action.kind === 'copy') return { text: await copyViewerLink($, webViewer) }
   if (action.kind === 'approve') return { text: await approveFromTerminal($) }
   if (action.kind === 'approval') {
     const value = action.rest.toLowerCase()
@@ -1502,8 +1513,8 @@ export const register: Register = (on, options) => {
         const bodyRows = e.props.scroll?.bodyRows ?? 0
         // bodyColumns is the room inside the pane frame; the viewport is the whole terminal.
         const width = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
-        // Hotkeys press only while the pane holds focus; from the prompt the chords do. The footer
-        // names whichever works where the keyboard is.
+        // Hotkeys press only while the pane holds focus; from the prompt `/todo w` and `/todo c` do.
+        // The footer names whichever works where the keyboard is.
         const focused = e.props.isFocused
         const openPress = (): void => void guard($, 'viewer open', undefined, () => pressOpen($))
         const copyPress = (press: { surface: RenderSurface }): void =>
@@ -1558,7 +1569,7 @@ export const register: Register = (on, options) => {
                   <Button key="viewer-open" hotkey={OPEN_HOTKEY} plain label={OPEN_LABEL} onPress={openPress} />
                 ) : (
                   <Button key="viewer-open" plain label={OPEN_LABEL} onPress={openPress}>
-                    <Text color={accent}>{OPEN_CHORD}</Text>
+                    <Text color={accent}>{OPEN_COMMAND}</Text>
                     <Text>{`: ${OPEN_LABEL}`}</Text>
                   </Button>
                 )}
@@ -1568,7 +1579,7 @@ export const register: Register = (on, options) => {
                     <Button key="viewer-copy" hotkey={COPY_HOTKEY} plain label={COPY_LABEL} onPress={copyPress} />
                   ) : (
                     <Button key="viewer-copy" plain label={COPY_LABEL} onPress={copyPress}>
-                      <Text color={accent}>{COPY_CHORD}</Text>
+                      <Text color={accent}>{COPY_COMMAND}</Text>
                       <Text>{`: ${COPY_LABEL}`}</Text>
                     </Button>
                   ))}
@@ -1580,21 +1591,25 @@ export const register: Register = (on, options) => {
     ),
   )
 
-  // A pane hotkey never fires from the prompt, so there the footer's two actions answer the chords
-  // `ctrl+x w` and `ctrl+x c` instead, and `ctrl+x a` approves the plan as `/todo approve` does,
-  // whether or not the web viewer is on. Returning `{}` without `next` takes the key. A matched key
-  // holds the prompt until the hook settles (50 ms at most), so the work runs unawaited, as a press does.
-  on('ui.key', { component: 'Prompt', key: ['ctrl+x w', 'ctrl+x c', 'ctrl+x a'] }, async ($, e, next) => {
-    if (e.key === APPROVE_CHORD) {
-      void guard($, 'approve chord', undefined, async () => {
-        safeToast($, await approveFromTerminal($))
-      })
-      return {}
-    }
-    const action = chordAction(e.key)
-    if (action === undefined || !webViewer) return next(e)
-    if (action === 'open') void guard($, 'viewer open chord', undefined, () => pressOpen($))
-    else void guard($, 'viewer copy chord', undefined, () => pressCopy($, 'terminal'))
+  // Enter on an empty prompt approves a waiting plan, as `/todo approve` does. Every other Enter goes
+  // on untouched. A matched key holds the prompt until the hook settles (50 ms at most, after which the
+  // key goes on), so the draft is read first: an Enter with text, the usual case, goes on after that one
+  // read. Only an empty Enter reads the plan, and the approval runs unawaited. A hook that throws lets
+  // the key go on. `$.prompt.read` never rejects; another plugin's prompt.read hook could still make a
+  // draft read as empty, which is accepted here.
+  on('ui.key', { component: 'Prompt', key: 'return' }, async ($, e, next) => {
+    if (!isPlainSubmit(e)) return next(e)
+    const take = await guard($, 'enter approve', false, async () => {
+      if (!approvesOnEnter(e, (await $.prompt.read()).text, true)) return false
+      const view = await approvalView($)
+
+      return view.pending && !view.empty
+    })
+    if (!take) return next(e)
+    void guard($, 'enter approve', undefined, async () => {
+      safeToast($, await approveFromTerminal($))
+    })
+
     return {}
   })
 

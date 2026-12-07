@@ -4,7 +4,7 @@ import { ACCENT_NAMES } from './accent'
 // The `/todo` subcommands, in the order the typeahead and the usage text list them. One table feeds
 // the parser, the usage line, the argument hint and the autocomplete rows, so they cannot drift.
 // `clear`, `off` and the approval switch get no short form: a slip there drops the plan or a guard.
-export type SubcommandName = 'approve' | 'web' | 'approval' | 'clear' | 'color' | 'off' | 'on'
+export type SubcommandName = 'approve' | 'web' | 'copy' | 'approval' | 'clear' | 'color' | 'off' | 'on'
 type Subcommand = {
   name: SubcommandName
   description: string
@@ -18,6 +18,7 @@ type Subcommand = {
 export const SUBCOMMANDS: readonly Subcommand[] = [
   { name: 'approve', description: 'Approve the plan so Claude starts', aliases: ['a', 'y', 'yes', 'ok'] },
   { name: 'web', description: 'Open the workflow builder in your browser', aliases: ['w'] },
+  { name: 'copy', description: 'Copy a one-time login link to the web viewer', aliases: ['c'] },
   { name: 'approval', description: 'Turn the approval wait on or off for this session', aliases: [], args: 'on|off', values: ['on', 'off'] },
   { name: 'clear', description: 'Empty the plan', aliases: [] },
   { name: 'color', description: 'Set the accent color, saved for every session', aliases: ['colour'], args: '<name|#hex|reset>', values: [...ACCENT_NAMES, 'reset'] },
@@ -25,10 +26,17 @@ export const SUBCOMMANDS: readonly Subcommand[] = [
   { name: 'on', description: 'Turn plan enforcement back on', aliases: [] },
 ]
 
-// The prompt chord that approves the plan, and the text proposed as the dim suggestion while a plan
-// waits. register.tsx spells the chord literally in its ui.key matcher.
-export const APPROVE_CHORD = 'ctrl+x a'
+// The text proposed as the dim suggestion while a plan waits.
 export const APPROVE_SUGGESTION = '/todo approve'
+
+// Enter on an empty prompt approves a waiting plan. Only a plain Enter that would submit the draft
+// counts: one with a modifier, or one bound to something else (a rebound submit, a newline), passes on,
+// and so does any Enter while the box holds text.
+export type PromptKey = { key: string; ctrl?: true; shift?: true; meta?: true; action?: string }
+export const isPlainSubmit = (key: PromptKey): boolean =>
+  key.key === 'return' && key.ctrl === undefined && key.shift === undefined && key.meta === undefined && key.action === 'chat:submit'
+export const approvesOnEnter = (key: PromptKey, draft: string, pending: boolean): boolean =>
+  pending && isPlainSubmit(key) && draft.trim() === ''
 
 const form = (sub: Subcommand): string => (sub.args === undefined ? sub.name : `${sub.name} ${sub.args}`)
 const short = (sub: Subcommand): string => (sub.aliases[0] === undefined ? '' : ` (or ${sub.aliases[0]})`)

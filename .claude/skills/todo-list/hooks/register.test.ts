@@ -1773,18 +1773,18 @@ test('the pane footer names the key that works where the keyboard is', async ($,
   setup(on)
   await $.tool.call(SET)
   // A hotkey presses only while the pane holds focus: focused, the footer draws `w: Open`; from the
-  // prompt it draws the chord the ui.key hook takes, `ctrl+x w: Open`, and carries no hotkey.
+  // prompt it draws the command that does the same, `/todo w: Open`, and carries no hotkey.
   const focused = await mountPane($, 20, {}, true)
   const open = await focused.find({ key: 'viewer-open' })
   expect(open?.props.plain).toBe(true)
   expect(open?.props.hotkey).toBe('w')
-  expect(JSON.stringify(await focused.drawn())).not.toContain('ctrl+x w')
+  expect(JSON.stringify(await focused.drawn())).not.toContain('/todo w')
   await focused.unmount()
   const unfocused = await mountPane($, 20, {}, false)
   const idle = await unfocused.find({ key: 'viewer-open' })
   expect(idle?.props.plain).toBe(true)
   expect(idle?.props.hotkey).toBeUndefined()
-  expect(JSON.stringify(await unfocused.drawn())).toContain('ctrl+x w')
+  expect(JSON.stringify(await unfocused.drawn())).toContain('/todo w')
 })
 
 test('the unfocused footer Open button still presses, as a click does', async ($, on) => {
@@ -1795,8 +1795,8 @@ test('the unfocused footer Open button still presses, as a click does', async ($
   const ui = await mountPane($, 20, {}, false)
   await ui.press({ key: 'viewer-open' })
   expect(commands.some(c => c[0] === 'open' && c[1] === TOKEN_URL)).toBe(true)
-  // The port is known now, so Copy is drawn too, naming its chord while unfocused.
+  // The port is known now, so Copy is drawn too, naming its command while unfocused.
   const copy = await ui.find({ key: 'viewer-copy' })
   expect(copy?.props.hotkey).toBeUndefined()
-  expect(JSON.stringify(await ui.drawn())).toContain('ctrl+x c')
+  expect(JSON.stringify(await ui.drawn())).toContain('/todo c')
 })
