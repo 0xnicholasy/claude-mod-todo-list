@@ -1740,6 +1740,69 @@ test('the pane footer is not drawn when webViewer is off', { options: { webViewe
   expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
 })
 
+test('the pane footer starts with Approve while a plan waits, and drops it once approved', async ($, on) => {
+  const rec = recordPress(on)
+  setup(on)
+  await startInteractive($, on)
+  await $.tool.call(SET)
+  // Unfocused, Enter on an empty prompt approves: the item names Enter and carries no hotkey.
+  const idle = await mountPane($, 20, {}, false)
+  const approve = await idle.find({ key: 'viewer-approve' })
+  expect(approve?.props.hotkey).toBeUndefined()
+  expect(JSON.stringify(await idle.drawn())).toContain('Enter')
+  await idle.press({ key: 'viewer-approve' })
+  expect(rec.toasts).toContain('Plan approved (rev 1).')
+  await idle.unmount()
+  const after = await mountPane($, 20, {}, false)
+  expect(await after.find({ key: 'viewer-approve' })).toBeUndefined()
+  expect(await after.find({ key: 'viewer-open' })).toBeDefined()
+  await after.unmount()
+  // Focused, Enter presses the focused button, so the item is the hotkey `a`.
+  await $.tool.call({ tool: TOOL, op: 'set', title: 'Next', nodes: [{ title: 'A' }] })
+  const focused = await mountPane($, 20, {}, true)
+  expect((await focused.find({ key: 'viewer-approve' }))?.props.hotkey).toBe('a')
+})
+
+test('the Approve item shows with the web viewer off, and a plan that is not waiting shows none', { options: { webViewer: false } }, async ($, on) => {
+  setup(on)
+  await startInteractive($, on)
+  const empty = await mountPane($)
+  expect(await empty.find({ key: 'viewer-approve' })).toBeUndefined()
+  await empty.unmount()
+  await $.tool.call(SET)
+  const ui = await mountPane($)
+  expect(await ui.find({ key: 'viewer-approve' })).toBeDefined()
+  expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
+})
+
+test('Open asks the server to focus an open viewer tab and then does not open a new one', async ($, on) => {
+  const rec = recordPress(on)
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  runResult = ran(0, '{"focused":true,"port":47390}\n')
+  const ui = await mountPane($, 20, {}, false)
+  await ui.press({ key: 'viewer-open' })
+  const started = commands.find(c => c[0] === 'node')
+  expect(started?.slice(2, 4)).toEqual(['--ensure', '--dir'])
+  expect(started?.[started.indexOf('--focus') + 1]).toBe('sess-1')
+  expect(commands.some(c => c[0] === 'open')).toBe(false)
+  expect(rec.toasts).toEqual(['Showing this session in your open viewer tab.'])
+  expect((await $.command.run(todo('web'))).text).toBe('Showing this session in your open viewer tab.')
+})
+
+test('Copy and /todo c never pass --focus, so they mint a fresh link', async ($, on) => {
+  recordPress(on)
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  await startInteractive($, on)
+  runResult = ran(0, `{"url":"${TOKEN_URL}"}\n`)
+  await $.command.run(todo('copy'))
+  const started = commands.filter(c => c[0] === 'node')
+  expect(started).toHaveLength(1)
+  expect(started[0]).not.toContain('--focus')
+})
+
 test('overlapping snapshot writes and the tombstone settle on the tombstone with the latest plan', async ($, on) => {
   setup(on)
   env = { CLAUDE_CONFIG_DIR: '/cfg' }

@@ -2,7 +2,8 @@
 // Local web viewer for the todo-list mod. Serves every session's plan snapshot as a live flowchart.
 // Zero dependencies, Node 18+. Listens on 127.0.0.1 only; pages and data need the one-time login code.
 //
-//   node server.mjs --ensure --dir <snapshot dir>   start the server if needed, print {"url":"..."}
+//   node server.mjs --ensure --dir <snapshot dir> [--focus <session id>]   start the server if needed, print {"url":"..."}
+//     (or {"focused":true,"port":N} when --focus switched a page that is already open)
 //   node server.mjs --serve  --dir <snapshot dir>   run the server in the foreground
 
 import { spawn } from 'node:child_process'
@@ -33,8 +34,15 @@ export const MAX_CLIENTS = 20
 export const DEFAULT_ACCENT = '#d97757'
 // Bumped when the viewer's wire contract changes. Health reports it, and `ensure` replaces a running
 // server that reports another one, so an old read-only server never keeps serving the builder page.
-export const PROTOCOL = 5
+export const PROTOCOL = 6
 export const MAX_BODY_BYTES = 64 * 1024
+const MAX_FOCUS_BYTES = 1024
+// How long a page has to confirm a focus event, and how many pages (newest first) are tried. A page
+// that cannot run script (a frozen background tab, a dead socket not yet closed) never confirms, so
+// the next one is tried, and with none confirmed a new tab is opened instead.
+const FOCUS_ACK_MS = 700
+const FOCUS_TRIES = 2
+const FOCUS_NONCE = /^[A-Za-z0-9_-]{16,64}$/
 // How long an oversized request's socket stays open after the 413 so the client can read it.
 const CLOSE_GRACE_MS = 200
 export const MAX_OPS = 50
@@ -73,6 +81,7 @@ export const STATIC_FILES = {
   '/chain-layout.mjs': { file: 'chain-layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/keys.mjs': { file: 'keys.mjs', type: 'text/javascript; charset=utf-8' },
   '/locked.css': { file: 'locked.css', type: 'text/css; charset=utf-8' },
+  '/icon.svg': { file: 'icon.svg', type: 'image/svg+xml' },
   '/layout.mjs': { file: 'layout.mjs', type: 'text/javascript; charset=utf-8' },
   '/ops.mjs': { file: 'ops.mjs', type: 'text/javascript; charset=utf-8' },
   '/sessions.mjs': { file: 'sessions.mjs', type: 'text/javascript; charset=utf-8' },
@@ -87,7 +96,7 @@ export const SECURITY_HEADERS = {
 }
 
 const LOCKED_PAGE =
-  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><link rel="stylesheet" href="/locked.css"><body><p>Open the viewer with /todo web or the Open button in the Plan pane in Claude Code.</p></body></html>'
+  '<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/locked.css"><body><p>Open the viewer with /todo web or the Open button in the Plan pane in Claude Code.</p></body></html>'
 
 export const dirHashOf = dir => createHash('sha256').update(dir).digest('hex').slice(0, 16)
 
@@ -580,6 +589,41 @@ export const startServer = ({
       return send(res, 200, 'application/json', JSON.stringify({ removed }))
     }
 
+    // POST /api/focus-ack: the page that took a focus event confirms it with the event's nonce. The
+    // usual write checks apply; an unknown or late nonce is answered 404 and changes nothing.
+    const handleFocusAck = (req, res) => {
+      if (!guardWrite(req, res)) return undefined
+      let text = ''
+      let tooBig = false
+      req.setEncoding('utf8')
+      req.on('data', chunk => {
+        text += chunk
+        if (text.length > MAX_FOCUS_BYTES) {
+          tooBig = true
+          text = ''
+          req.destroy()
+        }
+      })
+      req.on('end', () => {
+        if (tooBig) return undefined
+        let body = null
+        try {
+          body = JSON.parse(text)
+        } catch {
+          body = null
+        }
+        if (!isRecord(body) || typeof body.nonce !== 'string' || !FOCUS_NONCE.test(body.nonce)) return failWith(res, 400, 'Bad nonce')
+        const confirm = focusWaits.get(body.nonce)
+        if (confirm === undefined) return failWith(res, 404, 'Unknown nonce')
+        confirm()
+
+        return send(res, 200, 'application/json', '{"ok":true}')
+      })
+      req.on('error', () => undefined)
+
+      return undefined
+    }
+
     // POST /api/sessions/<id>/remove: removes one ended session. The body is ignored.
     const handleRemove = (req, res, id) => {
       if (!guardWrite(req, res)) return undefined
@@ -703,11 +747,85 @@ export const startServer = ({
       return send(res, 200, 'application/json', JSON.stringify({ code: mintCode() }))
     }
 
+    // Focus events waiting for a page to confirm them: nonce -> resolve.
+    const focusWaits = new Map()
+    // Sends the focus event to one page and waits for its confirmation. True when it confirmed in time.
+    const focusOne = (client, session) =>
+      new Promise(resolve => {
+        const nonce = randomBytes(16).toString('base64url')
+        const timer = setTimeout(() => {
+          focusWaits.delete(nonce)
+          resolve(false)
+        }, FOCUS_ACK_MS)
+        focusWaits.set(nonce, () => {
+          clearTimeout(timer)
+          focusWaits.delete(nonce)
+          resolve(true)
+        })
+        try {
+          client.write(`event: focus\ndata: ${JSON.stringify({ session, nonce })}\n\n`)
+        } catch {
+          // A socket that broke under the write never confirms; the timer answers false.
+        }
+      })
+
+    // `ensure --focus` asks here to switch the newest open page to a session. The check is the
+    // login-code one (loopback, no Origin, master secret); the body is {"session": "<id>"}. The
+    // newest page is tried first; `pages` is 1 when a page confirmed the switch, else 0.
+    const handleFocus = (req, res) => {
+      const fail = (status, error) => send(res, status, 'application/json', JSON.stringify({ error }))
+      const remote = req.socket.remoteAddress
+      if (remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') return fail(403, 'Loopback only')
+      if (req.headers.origin !== undefined) return fail(403, 'Forbidden origin')
+      if (!tokenMatches(req.headers[MASTER_HEADER], master)) return fail(403, 'Bad master secret')
+      let text = ''
+      let tooBig = false
+      req.setEncoding('utf8')
+      req.on('data', chunk => {
+        text += chunk
+        if (text.length > MAX_FOCUS_BYTES) {
+          tooBig = true
+          text = ''
+          req.destroy()
+        }
+      })
+      req.on('end', () => {
+        if (tooBig) return undefined
+        let body = null
+        try {
+          body = JSON.parse(text)
+        } catch {
+          body = null
+        }
+        if (!isRecord(body) || typeof body.session !== 'string' || !SESSION_ID.test(body.session)) return fail(400, 'Bad session id')
+        const session = body.session
+        void (async () => {
+          const newestFirst = [...clients].reverse().slice(0, FOCUS_TRIES)
+          let confirmed = false
+          for (const client of newestFirst) {
+            if (!clients.has(client)) continue
+            if (await focusOne(client, session)) {
+              confirmed = true
+              break
+            }
+          }
+          send(res, 200, 'application/json', JSON.stringify({ pages: confirmed ? 1 : 0 }))
+        })()
+
+        return undefined
+      })
+      req.on('error', () => undefined)
+
+      return undefined
+    }
+
     const server = http.createServer((req, res) => {
       if (!isAllowedHost(req.headers.host, boundPort)) return send(res, 403, 'text/plain; charset=utf-8', 'Forbidden')
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const pathname = url.pathname
       if (req.method === 'POST' && pathname === '/api/login-code') return handleLoginCode(req, res)
+      if (req.method === 'POST' && pathname === '/api/focus') return handleFocus(req, res)
+      if (req.method === 'POST' && pathname === '/api/focus-ack') return handleFocusAck(req, res)
       const opsRoute = /^\/api\/sessions\/([^/]+)\/ops$/.exec(pathname)
       if (req.method === 'POST' && opsRoute !== null) {
         let id = ''
@@ -732,7 +850,7 @@ export const startServer = ({
         return handleRemove(req, res, id)
       }
       // The POST-only routes answer any other method with 405, a GET included.
-      if (pathname === '/api/clear-ended' || /^\/api\/sessions\/[^/]+\/(?:remove|ops)$/.test(pathname)) {
+      if (pathname === '/api/clear-ended' || pathname === '/api/focus-ack' || /^\/api\/sessions\/[^/]+\/(?:remove|ops)$/.test(pathname)) {
         return send(res, 405, 'text/plain; charset=utf-8', 'Method not allowed', false, { Allow: 'POST' })
       }
       // No CORS headers anywhere: a browser preflight (OPTIONS) is refused like any other method.
@@ -927,6 +1045,49 @@ const requestCode = (port, master) =>
     req.on('error', () => resolve(null))
     req.end()
   })
+// Asks the running server to switch its newest open page to `session`. Resolves the number of open
+// pages, or 0 on any failure.
+const requestFocus = (port, master, session) =>
+  new Promise(resolve => {
+    const payload = JSON.stringify({ session })
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: '/api/focus',
+        method: 'POST',
+        timeout: FOCUS_ACK_MS * FOCUS_TRIES + HEALTH_TIMEOUT_MS,
+        headers: { Host: `127.0.0.1:${port}`, [MASTER_HEADER]: master, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+      },
+      res => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => {
+          text += chunk
+        })
+        res.on('end', () => {
+          try {
+            const body = JSON.parse(text)
+            resolve(res.statusCode === 200 && isRecord(body) && Number.isInteger(body.pages) ? body.pages : 0)
+          } catch {
+            resolve(0)
+          }
+        })
+      },
+    )
+    req.on('timeout', () => req.destroy())
+    req.on('error', () => resolve(0))
+    req.end(payload)
+  })
+
+// With a session to focus, a page that is already open is switched to it and no login code is minted.
+const reach = async (port, master, focus) => {
+  if (focus !== undefined && (await requestFocus(port, master, focus)) > 0) return { port, focused: true }
+  const code = await requestCode(port, master)
+
+  return code === null ? null : { port, code }
+}
+
 const sleep = ms => new Promise(done => setTimeout(done, ms))
 
 const waitUntilGone = async port => {
@@ -936,8 +1097,8 @@ const waitUntilGone = async port => {
 
 // Finds or starts the viewer for `dir`. A running server is reused only when it is a viewer for this
 // very folder (dirHash) of this version and viewer.json holds its master secret. An older version of this
-// folder's own server is stopped and replaced. Resolves { port, code } (a one-time login code) or null.
-export const ensure = async (dir, { defaultPort = DEFAULT_PORT } = {}) => {
+// folder's own server is stopped and replaced. Resolves { port, code } (a one-time login code), { port, focused: true } when `focus` switched an open page, or null.
+export const ensure = async (dir, { defaultPort = DEFAULT_PORT, focus } = {}) => {
   const hash = dirHashOf(dir)
   const info = readInfo(dir)
   const ports = [...new Set([info?.port, defaultPort].filter(port => Number.isInteger(port) && port > 0))]
@@ -946,8 +1107,8 @@ export const ensure = async (dir, { defaultPort = DEFAULT_PORT } = {}) => {
     if (health === null || health.dirHash !== hash) continue
     const owned = info !== null && info.pid === health.pid
     if (health.version === VERSION && health.protocol === PROTOCOL && owned && typeof info.master === 'string') {
-      const code = await requestCode(port, info.master)
-      if (code !== null) return { port, code }
+      const reached = await reach(port, info.master, focus)
+      if (reached !== null) return reached
     }
     if (owned && (health.version !== VERSION || health.protocol !== PROTOCOL)) {
       try {
@@ -969,8 +1130,8 @@ export const ensure = async (dir, { defaultPort = DEFAULT_PORT } = {}) => {
     await sleep(150)
     const fresh = readInfo(dir)
     if (fresh !== null && fresh.pid === child.pid && typeof fresh.master === 'string' && (await healthOf(fresh.port)) !== null) {
-      const code = await requestCode(fresh.port, fresh.master)
-      if (code !== null) return { port: fresh.port, code }
+      const reached = await reach(fresh.port, fresh.master, focus)
+      if (reached !== null) return reached
     }
   }
 
@@ -1016,12 +1177,14 @@ const main = async () => {
   const dir = path.resolve(given)
   if (process.argv.includes('--serve')) return serve(dir)
   if (process.argv.includes('--ensure')) {
-    const found = await ensure(dir)
+    const focus = argValue('--focus')
+    const found = await ensure(dir, { focus: focus !== undefined && SESSION_ID.test(focus) ? focus : undefined })
     if (found === null) {
       process.stderr.write('the viewer server did not answer within 5 seconds\n')
       process.exit(1)
     }
-    process.stdout.write(`${JSON.stringify({ url: urlOf(found.port, found.code) })}\n`)
+    const out = found.focused === true ? { focused: true, port: found.port } : { url: urlOf(found.port, found.code) }
+    process.stdout.write(`${JSON.stringify(out)}\n`)
     process.exit(0)
   }
   process.stderr.write('Usage: server.mjs --ensure|--serve --dir <snapshot dir>\n')

@@ -204,6 +204,25 @@ export const viewerUrl = (stdout: string): string | undefined => {
   }
 }
 
+export type ViewerAnswer = { url: string } | { focused: true; port: number }
+
+// What `server.mjs --ensure` printed: a login URL, or `{"focused":true,"port":N}` when it switched an
+// already open page to this session (--focus) and minted no code. Undefined for anything else.
+export const viewerAnswer = (stdout: string): ViewerAnswer | undefined => {
+  const url = viewerUrl(stdout)
+  if (url !== undefined) return { url }
+  const line = stdout.trim().split('\n').at(-1) ?? ''
+  try {
+    const parsed = JSON.parse(line) as { focused?: boolean; port?: number }
+
+    return parsed.focused === true && typeof parsed.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+      ? { focused: true, port: parsed.port }
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // The program that opens a URL in the default browser, by `uname -s`; undefined where there is none.
 export const browserOpener = (uname: string): string | undefined => {
   const system = uname.trim()
