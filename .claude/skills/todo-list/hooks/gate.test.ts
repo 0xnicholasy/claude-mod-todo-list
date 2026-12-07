@@ -1,7 +1,11 @@
 import { expect, test } from 'claude-code/testing'
 import { BLOCKED_TOOLS, MAX_DENIES, decideGate, denyText, INSTRUCTION_TEXT, normalizePath, onNewPrompt, onPlanTouched, planContext, touchesBuilderFiles, transition } from './gate'
 import type { GateInput } from './gate'
-import { approvalWaitText, awaitingApproval, commit } from './approval'
+import { approvalWaitText, awaitingApproval, commit as commitRule, DEFAULT_APPROVAL_RULE } from './approval'
+import type { PlanActor } from '../types'
+
+// These tests are about a plan that waits, so they run with a rule under which every plan waits.
+const commit = (prev: Plan, next: Plan, actor: PlanActor, now: number): Plan => commitRule(prev, next, actor, now, { ...DEFAULT_APPROVAL_RULE, minSteps: 0 })
 import { emptyPlan, removeNode, setPlan } from './plan'
 import type { Plan } from './plan'
 

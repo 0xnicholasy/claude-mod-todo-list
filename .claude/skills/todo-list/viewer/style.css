@@ -1891,6 +1891,129 @@ dialog.help::backdrop {
   color: var(--text);
 }
 
+/* ---- settings panel (reuses the help sheet) */
+
+.settings-btn {
+  margin-left: auto;
+}
+
+.settings-btn + .help-btn {
+  margin-left: 0;
+}
+
+dialog.settings {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.set-form {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+}
+
+.set-group {
+  display: flex;
+  flex-direction: column;
+  margin-left: 16px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
+.set-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  min-height: 38px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.set-group .set-row:last-child {
+  border-bottom: 0;
+}
+
+.set-row:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.set-switch {
+  appearance: none;
+  position: relative;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel);
+  cursor: inherit;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.set-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 120ms var(--ease), background-color 120ms var(--ease);
+}
+
+.set-switch:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.set-switch:checked::after {
+  background: var(--ink-on-accent);
+  transform: translateX(14px);
+}
+
+.set-switch:focus-visible,
+.set-number:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.set-number {
+  width: 64px;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--field);
+  text-align: right;
+}
+
+.set-status {
+  min-height: 18px;
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.set-status.set-error {
+  color: var(--blocked);
+}
+
+.set-note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .set-switch,
+  .set-switch::after {
+    transition: none;
+  }
+}
+
 @media (max-width: 960px) {
   .help-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -473,6 +473,7 @@ const ICONS = {
   trash: 'M3.5 4.5h9 M6.5 4.5V3h3v1.5 M5 4.5l.5 8.5h5l.5-8.5',
   send: 'M8 12.5V3.5 M4 7.5l4-4 4 4',
   check: 'M2.5 6.5l2.5 2.5 4.5-5',
+  settings: 'M3 5h6 M12 5h1 M3 11h1 M7 11h6 M10.5 3.5v3 M5.5 9.5v3',
   help: 'M6 6.2a2 2 0 1 1 3 1.7c-.7.4-1 .8-1 1.6 M8 11.8v.4',
   link: 'M7 9a2.5 2.5 0 0 0 3.5 0l2-2a2.5 2.5 0 0 0-3.5-3.5l-.8.8 M9 7a2.5 2.5 0 0 0-3.5 0l-2 2a2.5 2.5 0 0 0 3.5 3.5l.8-.8',
 }
@@ -1694,6 +1695,7 @@ const openHelp = () => {
 
 const addHelpButton = bar => {
   if (keys === null || bar.querySelector('.help-btn') !== null) return
+  if (bar.querySelector('.settings-btn') === null) bar.append(iconButton(ICONS.settings, 'Settings', 'icon-btn settings-btn', openSettings))
   const node = iconButton(ICONS.help, 'Help', 'icon-btn help-btn', openHelp)
   node.title = withKey('Help', 'help')
   bar.append(node)
@@ -1787,6 +1789,159 @@ const buildHelp = () => {
   })
 
   return dialog
+}
+
+// ---- settings panel: <config>/todo-list/settings.json through GET and POST /api/settings
+
+const SETTINGS_SAVE_DELAY_MS = 450
+let settingsDialog = null
+
+// What a session acts on: the file's values, else the open session's own (its plugin options), else
+// the defaults. Only the file's keys and the ones changed here are saved, so opening the panel never
+// pins a plugin option into the file.
+const effectiveSettings = (reply, session) => ({
+  ...reply.defaults,
+  ...(session?.settings ?? {}),
+  ...reply.settings,
+  approvalRule: { ...reply.defaults.approvalRule, ...reply.settings.approvalRule },
+})
+
+const settingToggle = (label, checked, onChange) => {
+  const row = el('label', 'set-row')
+  const input = el('input', 'set-switch')
+  input.type = 'checkbox'
+  input.checked = checked
+  input.addEventListener('change', () => onChange(input.checked))
+  row.append(el('span', 'set-label', label), input)
+
+  return { row, input }
+}
+
+const buildSettings = () => {
+  const dialog = el('dialog', 'help settings')
+  dialog.setAttribute('aria-label', 'Settings')
+  const box = el('div', 'help-box')
+  const top = el('div', 'help-top')
+  top.append(el('h2', 'help-heading', 'Settings'), iconButton(ICONS.remove, 'Close', 'icon-btn', () => dialog.close()))
+  const form = el('div', 'set-form')
+  const status = el('p', 'set-status')
+  status.setAttribute('role', 'status')
+  const note = el('p', 'set-note', 'Applies to running sessions at their next prompt.')
+  box.append(top, form, status, note)
+  dialog.append(box)
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close()
+  })
+  dialog.formEl = form
+  dialog.statusEl = status
+
+  return dialog
+}
+
+const fillSettings = dialog => {
+  const form = dialog.formEl
+  const status = dialog.statusEl
+  let timer = null
+  let saving = Promise.resolve()
+  let values = null
+  // The keys the file holds plus the ones changed here: the only ones sent.
+  let stored = {}
+  const say = (text, failed = false) => {
+    status.textContent = text
+    status.classList.toggle('set-error', failed)
+  }
+  const send = () => {
+    timer = null
+    const body = JSON.parse(JSON.stringify(stored))
+    saving = saving.then(async () => {
+      try {
+        await postAction('/api/settings', body)
+        say('Saved')
+      } catch (error) {
+        say(`Not saved: ${error.message}`, true)
+      }
+    })
+  }
+  const save = immediate => {
+    say('')
+    if (timer !== null) clearTimeout(timer)
+    if (immediate) send()
+    else timer = setTimeout(send, SETTINGS_SAVE_DELAY_MS)
+  }
+  // Closing flushes a number still waiting to be saved.
+  dialog.addEventListener('close', () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      send()
+    }
+  })
+  const setting = (label, key, rule) => {
+    const holder = rule ? values.approvalRule : values
+    return settingToggle(label, holder[key], checked => {
+      holder[key] = checked
+      if (rule) stored.approvalRule = { ...values.approvalRule }
+      else stored[key] = checked
+      refresh()
+      save(true)
+    })
+  }
+  let dependents = []
+  const refresh = () => {
+    for (const item of dependents) item.disabled = !values.approval
+  }
+  const draw = reply => {
+    values = effectiveSettings(reply, selectedSession())
+    stored = JSON.parse(JSON.stringify(reply.settings))
+    form.replaceChildren()
+    const wait = setting('Wait for approval', 'approval', false)
+    const stepsRow = el('label', 'set-row')
+    const steps = el('input', 'set-number')
+    steps.type = 'number'
+    steps.min = '0'
+    steps.max = '50'
+    steps.step = '1'
+    steps.value = String(values.approvalRule.minSteps)
+    steps.setAttribute('aria-label', 'Minimum steps, 0 means always')
+    steps.addEventListener('input', () => {
+      const n = Number(steps.value)
+      if (steps.value === '' || !Number.isFinite(n)) return
+      values.approvalRule.minSteps = Math.min(50, Math.max(0, Math.trunc(n)))
+      stored.approvalRule = { ...values.approvalRule }
+      save(false)
+    })
+    steps.addEventListener('change', () => {
+      steps.value = String(values.approvalRule.minSteps)
+    })
+    stepsRow.append(el('span', 'set-label', 'Only when the plan has at least this many steps (0 = always)'), steps)
+    const nested = setting('or has nested steps', 'nested', true)
+    const parallel = setting('or has parallel steps', 'parallel', true)
+    const mine = setting('or has steps owned by you', 'userSteps', true)
+    const group = el('div', 'set-group')
+    group.append(stepsRow, nested.row, parallel.row, mine.row)
+    dependents = [steps, nested.input, parallel.input, mine.input]
+    const enforce = setting('Require a plan before Claude changes files', 'enforce', false)
+    const builder = setting('Open the builder when a plan needs approval', 'openBuilder', false)
+    const pane = setting('Open the pane at session start', 'autoOpenPane', false)
+    form.append(wait.row, group, enforce.row, builder.row, pane.row)
+    refresh()
+  }
+  fetch('/api/settings')
+    .then(async response => {
+      if (!response.ok) throw new Error(`The viewer answered ${response.status}`)
+      draw(await response.json())
+    })
+    .catch(error => {
+      form.replaceChildren()
+      say(`Could not load the settings: ${error.message}`, true)
+    })
+}
+
+const openSettings = () => {
+  if (settingsDialog !== null) settingsDialog.remove()
+  settingsDialog = buildSettings()
+  document.body.append(settingsDialog)
+  settingsDialog.showModal()
+  fillSettings(settingsDialog)
 }
 
 const focusCanvas = () => (chainShown ? chartEl.querySelector('svg[tabindex]') : svgEl)?.focus({ preventScroll: true })

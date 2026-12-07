@@ -1,10 +1,9 @@
 import type { PromptAutocompleteInput, PromptAutocompleteSuggestion } from 'claude-code'
-import { ACCENT_NAMES } from './accent'
 
 // The `/todo` subcommands, in the order the typeahead and the usage text list them. One table feeds
 // the parser, the usage line, the argument hint and the autocomplete rows, so they cannot drift.
 // `clear`, `off` and the approval switch get no short form: a slip there drops the plan or a guard.
-export type SubcommandName = 'approve' | 'web' | 'copy' | 'approval' | 'clear' | 'color' | 'off' | 'on'
+export type SubcommandName = 'approve' | 'web' | 'copy' | 'approval' | 'clear' | 'off' | 'on'
 type Subcommand = {
   name: SubcommandName
   description: string
@@ -21,7 +20,6 @@ export const SUBCOMMANDS: readonly Subcommand[] = [
   { name: 'copy', description: 'Copy a one-time login link to the web viewer', aliases: ['c'] },
   { name: 'approval', description: 'Turn the approval wait on or off for this session', aliases: [], args: 'on|off', values: ['on', 'off'] },
   { name: 'clear', description: 'Empty the plan', aliases: [] },
-  { name: 'color', description: 'Set the accent color, saved for every session', aliases: ['colour'], args: '<name|#hex|reset>', values: [...ACCENT_NAMES, 'reset'] },
   { name: 'off', description: 'Turn plan enforcement off for this session', aliases: [] },
   { name: 'on', description: 'Turn plan enforcement back on', aliases: [] },
 ]

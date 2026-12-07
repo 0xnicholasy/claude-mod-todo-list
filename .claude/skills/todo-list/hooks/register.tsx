@@ -5,7 +5,7 @@ import { emptyActivity, reduceActivity } from './activity'
 import type { ActivityEvent } from './activity'
 import { needsRefit } from './fit'
 import type { PaneFit } from './fit'
-import { approvalOf, approvalRequired, approvalWaitText, approvedPromptText, approvePlan, awaitingApproval, commit } from './approval'
+import { AUTO_APPROVED_TEXT, DEFAULT_APPROVAL_RULE, approvalOf, approvalRequired, approvalWaitText, approvedPromptText, approvePlan, awaitingApproval, commit } from './approval'
 import type { ApproveResult } from './approval'
 import { ackText, applyBatch, changesCut, editNote, emptyAck, MAX_INBOX_FILE_BYTES, messageText, parseAck, parseInbox, pickNew, withResult } from './edits'
 import type { AckResult, BatchOutcome, InboxBatch } from './edits'
@@ -27,10 +27,11 @@ import {
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
 import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
+import { effectiveSettings, guardsTurnedOff, parseSettingsFile, settingsFilePath, settingsOffText } from './settings-file'
+import type { EffectiveSettings, SettingsOverlay } from './settings-file'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer } from './snapshot'
 import type { ViewerAnswer } from './snapshot'
 import type { SnapshotInput } from './snapshot'
-import { ACCENT_STORE_KEY, resolveAccent, validAccent } from './accent'
 import { APPROVE_SUGGESTION, approvesOnEnter, ARGUMENT_HINT, isPlainSubmit, isTodoDraft, parseTodoArgs, todoCompletions, USAGE } from './commands'
 import { APPROVE_ENTER, APPROVE_HOTKEY, APPROVE_LABEL, COPIED_TEXT, copyFailedText, COPY_COMMAND, COPY_HOTKEY, COPY_LABEL, FOCUSED_TEXT, FOOTER_ROWS, footerModel, footerRowsFor, GAP, NOT_OPENED_TEXT, OPEN_COMMAND, OPEN_HOTKEY, OPEN_LABEL, portOf, WEB_PREFIX } from './viewer-link'
 import { buildTree, DEFAULT_ACCENT, DEFAULT_WIDTH, paneRows, statusLine } from './tree'
@@ -54,8 +55,6 @@ const TIMER_STALE_MS = 5000
 const VIEWER_TIMEOUT_MS = 10000
 const ENV_TIMEOUT_MS = 3000
 const NO_NODE_TEXT = 'Node.js was not found on PATH; install Node 18+ to use /todo web.'
-const unknownColorText = (value: string): string =>
-  `Unknown color "${value}". Use a name (red, green, yellow, blue, magenta, cyan, white, gray, claude, or a ...Bright variant) or #rrggbb. For orange, try claude.`
 const NOT_OWNER_TEXT =
   'Error: the plan is owned by the main session. Subagents cannot change it; report your progress in your result instead.'
 
@@ -77,7 +76,17 @@ const approvalSession = atom({ plugin: 'todo-list', key: 'approvalSession' } as 
 const interactive = atom({ plugin: 'todo-list', key: 'interactive' } as const, true as boolean)
 // The plugin options the deep helpers need. Set at session.start and every turn.start (after a /clear
 // the atoms are back to these defaults, which are the options' own defaults).
-const settings = atom({ plugin: 'todo-list', key: 'settings' } as const, { approval: true, openBuilder: true, webViewer: true })
+const settings = atom({ plugin: 'todo-list', key: 'settings' } as const, {
+  approval: true,
+  openBuilder: true,
+  webViewer: true,
+  enforce: true,
+  approvalRule: DEFAULT_APPROVAL_RULE,
+  autoOpenPane: false,
+} as EffectiveSettings)
+// The overrides read from <config>/todo-list/settings.json (kept apart from `settings` so syncSettings
+// cannot clobber them) and where that file is; `path` stays null until resolved.
+const settingsFile = atom({ plugin: 'todo-list', key: 'settingsFile' } as const, { path: null, values: {} } as { path: string | null; values: SettingsOverlay })
 // The user's edit channel: the last batch applied (so a reload does not replay it), the results the
 // ack file reports, whether the poll timer was started, and a claim so two ticks never apply at once.
 // `started` is the time of the last tick (0: never), `busy` the time a tick claimed the inbox (0: free;
@@ -102,9 +111,6 @@ const inbox = atom({ plugin: 'todo-list', key: 'inbox' } as const, {
 })
 // Whether the builder was opened for a draft this session.
 const builderOpened = atom({ plugin: 'todo-list', key: 'builderOpened' } as const, false as boolean)
-// The accent set by `/todo color`, loaded from the plugin store at session start so it applies to
-// every session; null defers to the plugin option `accentColor`.
-const accentOverride = atom({ plugin: 'todo-list', key: 'accentOverride' } as const, null as string | null)
 // Whether the dropped-mirror toast has shown this session. Claimed with a compare-and-set update so
 // only one of several concurrent drops toasts. The host resets atoms on /clear (T01 Q7), and the
 // session.end clear path resets it too.
@@ -146,16 +152,53 @@ const viewerAddress = atom({ plugin: 'todo-list', key: 'viewerAddress' } as cons
 // closed. A /clear resets it to 'idle' and no session.start follows, so a cleared session does not re-open.
 const firstPromptOpen = atom({ plugin: 'todo-list', key: 'firstPromptOpen' } as const, 'idle' as 'idle' | 'armed' | 'done')
 
-type Settings = { approval: boolean; openBuilder: boolean; webViewer: boolean }
+type Settings = EffectiveSettings
 
-// Records the plugin options where the helpers that only get `$` can read them. Writes only on a
-// change, so the hooks that call it on every tool call cost a read.
+// Records the effective settings (plugin options overlaid by the settings file) where the helpers
+// that only get `$` can read them. Writes only on a change, so the hooks that call it on every tool
+// call cost two reads.
 async function syncSettings($: EngineInterface, wanted: Settings): Promise<void> {
-  const cur = await read($, settings)
-  if (cur.approval !== wanted.approval || cur.openBuilder !== wanted.openBuilder || cur.webViewer !== wanted.webViewer) {
-    await update($, settings, () => wanted)
+  const [cur, file] = await Promise.all([read($, settings), read($, settingsFile)])
+  const eff = effectiveSettings(wanted, file.values)
+  // Field by field, so a malformed stored atom throws here and the guard logs it.
+  const same =
+    cur.approval === eff.approval &&
+    cur.openBuilder === eff.openBuilder &&
+    cur.webViewer === eff.webViewer &&
+    cur.enforce === eff.enforce &&
+    cur.autoOpenPane === eff.autoOpenPane &&
+    JSON.stringify(cur.approvalRule) === JSON.stringify(eff.approvalRule)
+  if (!same) await update($, settings, () => eff)
+}
+
+// Reads <config>/todo-list/settings.json into the overlay atom. A missing file means no overrides; a
+// read failure keeps the last overlay and logs to debug. Called at session start, at each prompt and
+// before a plan change decides approval, not on every tool call. Read only while the web viewer is on:
+// the page is the only place to see and change the file, and the gate that keeps Claude's tools out of
+// the viewer folder knows that folder only from the snapshot dir. A read that newly turns approval or
+// enforcement off shows a toast, so a changed file never weakens a guard silently.
+async function loadSettingsFile($: EngineInterface, webViewer: boolean): Promise<void> {
+  if (!webViewer) return
+  try {
+    const before = await read($, settingsFile)
+    let path = before.path
+    if (path === null) {
+      const dir = snapshotDir(await envOf($, 'CLAUDE_CONFIG_DIR'), await envOf($, 'HOME'))
+      if (dir === undefined) return
+      path = settingsFilePath(dir)
+    }
+    const values = (await $.fs.exists(path)) ? parseSettingsFile(await $.fs.read(path)) : {}
+    const wasPath = path
+    await update($, settingsFile, cur => (cur.path === wasPath && JSON.stringify(cur.values) === JSON.stringify(values) ? cur : { path: wasPath, values }))
+    const off = guardsTurnedOff(before.values, values)
+    if (off.length > 0) $.ui.toast(settingsOffText(off))
+  } catch (error) {
+    $.ui.log(`todo-list: settings file read failed ${String(error)}`, { to: 'debug' })
   }
 }
+
+// The task tools whose successful main-loop calls are mirrored into the plan.
+const MIRRORED_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite'])
 
 // Runs a hook body and returns its fallback on any throw. Top-level function declaration because
 // `$` is passed to it (plugin validate rule).
@@ -204,8 +247,14 @@ async function envOf($: EngineInterface, name: string): Promise<string> {
 async function resolveSnapshot($: EngineInterface, cwd: string, enabled: boolean, accent: string): Promise<void> {
   const [sessionId, startedAt] = await Promise.all([$.session.id(), $.clock.now()])
   const dir = enabled ? snapshotDir(await envOf($, 'CLAUDE_CONFIG_DIR'), await envOf($, 'HOME')) : undefined
-  // The folder holds the person's plans and the inbox: owner only. A failure is ignored (the write creates it).
-  if (dir !== undefined) await $.process.run(['mkdir', '-m', '700', '-p', dir], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
+  // The folder holds the person's plans and the inbox, its parent viewer.json and settings.json: owner
+  // only. `mkdir -m` sets the mode of the last folder only, so the parent is tightened too, also when an
+  // older version created it 0755. A failure is ignored (the write creates the folder).
+  if (dir !== undefined) {
+    const parent = dir.replace(/\/+$/, '').replace(/\/[^/]*$/, '')
+    await $.process.run(['mkdir', '-m', '700', '-p', dir], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
+    if (parent !== '') await $.process.run(['chmod', '700', parent], { timeoutMs: ENV_TIMEOUT_MS }).catch(() => undefined)
+  }
   // The title survives a re-resolve of the same session (the classic SessionStart may land first);
   // a new session id after /clear starts without one.
   await update($, snapshot, cur => ({
@@ -237,10 +286,9 @@ async function noteSessionTitle($: EngineInterface, title: string | undefined): 
 
 // The plan, activity and identity of this session as the snapshot module wants them.
 async function snapshotInput($: EngineInterface, snap: SnapshotState, updatedAt: number): Promise<SnapshotInput> {
-  const [p, a, override, ib, cfg, person] = await Promise.all([
+  const [p, a, ib, cfg, person] = await Promise.all([
     read($, plan),
     read($, activity),
-    read($, accentOverride),
     read($, inbox),
     read($, settings),
     read($, interactive),
@@ -252,12 +300,13 @@ async function snapshotInput($: EngineInterface, snap: SnapshotState, updatedAt:
     name: snap.name ?? '',
     startedAt: snap.startedAt,
     updatedAt,
-    accent: override ?? snap.accent,
+    accent: snap.accent,
     plan: p,
     activity: a,
     approvalRequired: await approvalIsRequired($),
     // Edits are accepted only from a live, interactive session whose viewer option is on.
     canEdit: !snap.ended && person && cfg.webViewer,
+    settings: { approval: cfg.approval, enforce: cfg.enforce, openBuilder: cfg.openBuilder, autoOpenPane: cfg.autoOpenPane },
     lastAck: ib.lastAck,
   }
 }
@@ -491,37 +540,9 @@ async function runTodoCommand(
     if (value !== 'on' && value !== 'off') return { text: `Plan approval is ${on ? 'on' : 'off'}. ${USAGE}` }
     await update($, approvalSession, () => value === 'on')
     await refreshStatus($)
-    if (value === 'on' && !(await read($, settings)).approval) return { text: 'The approval option is off in the plugin options, so plan approval stays off.' }
+    if (value === 'on' && !(await read($, settings)).approval) return { text: 'Approval is off in the plugin options or the viewer settings, so plan approval stays off.' }
 
     return { text: value === 'on' ? 'Plan approval is on.' : 'Plan approval is off for this session.' }
-  }
-  if (action.kind === 'color') {
-    const value = action.rest
-    if (value.toLowerCase() === 'reset') {
-      await update($, accentOverride, () => null)
-      try {
-        await $.store.delete(ACCENT_STORE_KEY)
-      } catch (error) {
-        $.ui.log(`todo-list: accent store delete failed ${String(error)}`, { to: 'debug' })
-
-        return { text: 'Accent color reset for this session only; the saved color could not be cleared.' }
-      }
-
-      return { text: 'Accent color reset. The saved color is cleared for future sessions.' }
-    }
-    if (value === '') return { text: USAGE }
-    const accent = validAccent(value)
-    if (accent === null) return { text: unknownColorText(value) }
-    await update($, accentOverride, () => accent)
-    try {
-      await $.store.set(ACCENT_STORE_KEY, accent)
-    } catch (error) {
-      $.ui.log(`todo-list: accent store write failed ${String(error)}`, { to: 'debug' })
-
-      return { text: `Accent color set to ${accent} for this session only; it could not be saved.` }
-    }
-
-    return { text: `Accent color set to ${accent}. Saved for future sessions.` }
   }
   if (action.kind === 'pane') {
     await openPane($, true)
@@ -634,7 +655,7 @@ async function approvalView($: EngineInterface): Promise<{ pending: boolean; emp
 // How many times a decision is redone because the approval state moved under it.
 const MAX_GATE_REDOS = 2
 
-async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolean): Promise<GateDecision> {
+async function runGate($: EngineInterface, call: GateCall): Promise<GateDecision> {
   const { tool } = call
   const [stored, session, taskNow, cfg, snap] = await Promise.all([read($, planTool), read($, enforceSession), read($, task), read($, settings), read($, snapshot)])
   const writer = writerTarget(tool, call.input)
@@ -653,7 +674,7 @@ async function runGate($: EngineInterface, call: GateCall, enforceConfig: boolea
     tool,
     isPlanTool: isPlanTool(tool, stored.name),
     planToolName: stored.name ?? PLAN_TOOL_FULL_NAME,
-    enforceConfig,
+    enforceConfig: cfg.enforce,
     enforceSession: session,
     toolRegistered: stored.name !== null,
     toolOffered: stored.offered,
@@ -744,6 +765,7 @@ async function commitPlan(
   apply: (cur: Plan) => { plan: Plan } | { error: string },
 ): Promise<{ error: string } | { prev: Plan; next: Plan }> {
   let out = { error: 'Error: plan unchanged.' } as { error: string } | { prev: Plan; next: Plan }
+  const rule = (await read($, settings)).approvalRule
   await update($, plan, (cur: Plan) => {
     const result = apply(cur)
     if ('error' in result) {
@@ -751,7 +773,7 @@ async function commitPlan(
 
       return cur
     }
-    const next = commit(cur, result.plan, actor, now)
+    const next = commit(cur, result.plan, actor, now, rule)
     out = { prev: cur, next }
 
     return next
@@ -1071,7 +1093,13 @@ async function answerPlanCall($: EngineInterface, input: unknown, agentId: strin
   const needsUser = await approvalIsRequired($)
   if (needsUser && isNewDraft(committed.prev, committed.next)) void guard($, 'open builder', undefined, () => maybeOpenBuilder($))
 
-  return awaitingApproval(committed.next, needsUser) ? `${applied.text}\n\n${approvalWaitText((await read($, settings)).webViewer, committed.next.nodes.length === 0)}` : applied.text
+  if (awaitingApproval(committed.next, needsUser)) {
+    return `${applied.text}\n\n${approvalWaitText((await read($, settings)).webViewer, committed.next.nodes.length === 0)}`
+  }
+  // A plan the rule approved says so: the model starts without waiting.
+  if (needsUser && approvalOf(committed.next).auto === true && !approvalOf(committed.prev).auto) return `${applied.text}\n\n${AUTO_APPROVED_TEXT}`
+
+  return applied.text
 }
 
 // Mirrors a successful TaskCreate/TaskUpdate/TodoWrite call into the plan (D10). The call has
@@ -1177,35 +1205,28 @@ async function afterTool(
   }
 }
 
-// Loads the colour saved by `/todo color` into the atom. A store error or a bad value keeps the
-// default. Atoms reset on /clear after session.end and no session.start fires for it, so the first
-// turn.start after a /clear calls this too.
-async function loadSavedAccent($: EngineInterface): Promise<void> {
-  await guard($, 'accent load', undefined, async () => {
-    const saved = validAccent(await $.store.get(ACCENT_STORE_KEY))
-    if (saved !== null) await update($, accentOverride, () => saved)
-  })
-}
-
 export const register: Register = (on, options) => {
   // A missing value counts as on (D8).
-  const enforceConfig = options.enforce !== false
-  // Effective accent = saved `/todo color` (accentOverride) ?? plugin option ?? default; see resolveAccent.
-  const accentConfig = resolveAccent(null, options.accentColor)
   // A missing value counts as on: the web viewer writes snapshots unless turned off.
   const webViewer = options.webViewer !== false
   // The pane opens unasked only when this is true; `/todo` always opens it.
-  const autoOpenPane = options.autoOpenPane === true
+  const autoOpenPaneOption = options.autoOpenPane === true
   // Both default to on: a missing value counts as on.
   const approvalConfig = options.approval !== false
   const openBuilderConfig = options.openBuilder !== false
-  const current: Settings = { approval: approvalConfig, openBuilder: openBuilderConfig, webViewer }
+  const current: Settings = {
+    approval: approvalConfig,
+    openBuilder: openBuilderConfig,
+    webViewer,
+    enforce: options.enforce !== false,
+    approvalRule: DEFAULT_APPROVAL_RULE,
+    autoOpenPane: autoOpenPaneOption,
+  }
 
   on('session.start', async ($, e, next) => {
-    // Load the colour saved by `/todo color`. A store error or a bad value keeps the default.
-    await loadSavedAccent($)
     // Its own guard and first: a failing syncSettings must not leave a headless run on the interactive default.
     await guard($, 'interactive', undefined, () => update($, interactive, () => e.isInteractive))
+    await loadSettingsFile($, webViewer)
     await guard($, 'settings', undefined, () => syncSettings($, current))
     await guard($, 'session.start', undefined, async () => {
       try {
@@ -1235,13 +1256,13 @@ export const register: Register = (on, options) => {
       // person at the prompt. The host leaves an unasked open undrawn below 110 columns, so the
       // first prompt (an open the person asked for, placed at any width) opens it again if it is
       // still unplaced.
-      if (autoOpenPane && e.isInteractive && e.surface === 'terminal') {
+      if ((await read($, settings)).autoOpenPane && e.isInteractive && e.surface === 'terminal') {
         await update($, firstPromptOpen, () => 'armed')
         await openPane($)
       }
     })
     await guard($, 'snapshot start', undefined, async () => {
-      await resolveSnapshot($, e.cwd, webViewer, accentConfig)
+      await resolveSnapshot($, e.cwd, webViewer, DEFAULT_ACCENT)
       await seedInbox($)
       await startInboxPolling($)
       await publishSnapshot($)
@@ -1399,7 +1420,7 @@ export const register: Register = (on, options) => {
     if (kind === 'skip') return next(e)
     // A guard failure allows the call.
     const gated = await guard($, 'gate', { kind: 'allow' } as GateDecision, () =>
-      runGate($, { tool: e.tool, ...(e.agentId !== undefined ? { agentId: e.agentId } : {}), input: e }, enforceConfig),
+      runGate($, { tool: e.tool, ...(e.agentId !== undefined ? { agentId: e.agentId } : {}), input: e }),
     )
     // A subagent is held only by the approval wait and the builder-file rule, and records no activity.
     if (kind === 'sub') return gated.kind === 'deny' && (gated.approval === true || gated.files === true) ? { deny: gated.message } : next(e)
@@ -1423,6 +1444,8 @@ export const register: Register = (on, options) => {
   // The plan tool. The API serves a plugin's own tool only from a tool.call hook, so this one answers
   // every call to it and never reads `next`. The model reads the returned text as the tool result.
   on('tool.call', { tool: 'mcp__todo-list__plan' }, async ($, e) => {
+    // The rule may have changed in the viewer since the last prompt; read it before the change decides approval.
+    await loadSettingsFile($, webViewer)
     await guard($, 'settings', undefined, () => syncSettings($, current))
     const text = await guard($, 'plan tool', 'Error: the plan tool failed. Try again.', () =>
       answerPlanCall($, e, e.agentId),
@@ -1434,6 +1457,9 @@ export const register: Register = (on, options) => {
   // The end of a call, and D10: mirror TaskCreate, TaskUpdate and TodoWrite into the tree. The hook
   // runs after the tool succeeded and changes nothing in what the model sees.
   on('classic.PostToolUse', async ($, e, next) => {
+    // A mirrored task call can change the plan, so the rule it is judged by is read fresh, like a plan
+    // tool call. Other calls skip the read.
+    if (e.agent_id === undefined && MIRRORED_TOOLS.has(e.tool_name)) await loadSettingsFile($, webViewer)
     await guard($, 'settings', undefined, () => syncSettings($, current))
     await guard($, 'PostToolUse', undefined, () =>
       afterTool($, e.tool_name, e.tool_use_id, e.tool_input, e.tool_response, e.agent_id),
@@ -1481,7 +1507,7 @@ export const register: Register = (on, options) => {
 
   // turn.start fires once per prompt of the main loop and not for subagents (T01 Q7).
   on('turn.start', async ($, e, next) => {
-    if ((await read($, accentOverride)) === null) await loadSavedAccent($)
+    await loadSettingsFile($, webViewer)
     await guard($, 'settings', undefined, () => syncSettings($, current))
     // A /clear resets the atoms under a new session id and fires no session.start, so a prompt that
     // finds another session id than the stored one resolves the snapshot again.
@@ -1489,7 +1515,7 @@ export const register: Register = (on, options) => {
       if (!webViewer) return
       if ((await read($, snapshot)).sessionId !== (await $.session.id())) {
         await update($, sentPlan, () => null)
-        await resolveSnapshot($, await $.session.cwd(), webViewer, accentConfig)
+        await resolveSnapshot($, await $.session.cwd(), webViewer, DEFAULT_ACCENT)
         await seedInbox($)
       }
       await startInboxPolling($)
@@ -1521,7 +1547,7 @@ export const register: Register = (on, options) => {
       },
       async () => {
         const { Box, Text, Button } = $.ui.resolve(e)
-        const [p, a, override] = await Promise.all([read($, plan), read($, activity), read($, accentOverride)])
+        const [p, a] = await Promise.all([read($, plan), read($, activity)])
         // The engine clips the body to scroll.bodyRows, so the tree must fit that and not the
         // whole terminal, or the bottom (usually the current step) is cut off silently.
         const bodyRows = e.props.scroll?.bodyRows ?? 0
@@ -1548,7 +1574,7 @@ export const register: Register = (on, options) => {
         // The footer's row comes out of the tree's budget, never out of the current step.
         const footerRows = footer === null ? 0 : FOOTER_ROWS
         const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
-        const accent = override ?? accentConfig
+        const accent = DEFAULT_ACCENT
         // The host keeps the size a pane opened at, and a change of height alone does not redraw
         // it. A render that sees another terminal size, placement or plan height re-opens it.
         // Fired and not awaited: the re-open closes the instance being drawn. Main view only.
@@ -1647,8 +1673,7 @@ export const register: Register = (on, options) => {
     return {}
   })
 
-  // Typeahead rows for `/todo` arguments: subcommands and their short forms, then `approval` and
-  // `color` values. It runs on every keystroke, so any other draft passes on before a state read.
+  // Typeahead rows for `/todo` arguments: subcommands and their short forms, then `approval` values. It runs on every keystroke, so any other draft passes on before a state read.
   on('prompt.autocomplete', async ($, e, next) => {
     if (!isTodoDraft(e.text) && !e.text.trimStart().startsWith('/to')) return next(e)
 

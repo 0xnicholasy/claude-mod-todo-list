@@ -13,6 +13,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { readChains } from './chains.mjs'
+import { DEFAULT_SETTINGS, readSettings, writeSettings } from './settings.mjs'
 
 export const APP_NAME = 'todo-list-viewer'
 export const DEFAULT_PORT = 47390
@@ -34,8 +35,9 @@ export const MAX_CLIENTS = 20
 export const DEFAULT_ACCENT = '#d97757'
 // Bumped when the viewer's wire contract changes. Health reports it, and `ensure` replaces a running
 // server that reports another one, so an old read-only server never keeps serving the builder page.
-export const PROTOCOL = 6
+export const PROTOCOL = 7
 export const MAX_BODY_BYTES = 64 * 1024
+const MAX_SETTINGS_BYTES = 4 * 1024
 const MAX_FOCUS_BYTES = 1024
 // How long a page has to confirm a focus event, and how many pages (newest first) are tried. A page
 // that cannot run script (a frozen background tab, a dead socket not yet closed) never confirms, so
@@ -208,8 +210,18 @@ export const sanitizeSnapshot = value => {
     approvalRequired: v2 && value.approvalRequired === true,
     idle: v2 && value.idle === true,
     canEdit: v2 && value.canEdit === true && !ended,
+    ...(v2 && cleanSettings(value.settings) !== null ? { settings: cleanSettings(value.settings) } : {}),
     ...(v2 && cleanResult(value.lastAck) !== null ? { lastAck: cleanResult(value.lastAck) } : {}),
   }
+}
+
+// The four settings a session reports; anything else, or a missing key, drops the whole record.
+const SNAPSHOT_SETTING_KEYS = ['approval', 'enforce', 'openBuilder', 'autoOpenPane']
+const cleanSettings = value => {
+  if (typeof value !== 'object' || value === null) return null
+  if (!SNAPSHOT_SETTING_KEYS.every(key => typeof value[key] === 'boolean')) return null
+
+  return Object.fromEntries(SNAPSHOT_SETTING_KEYS.map(key => [key, value[key]]))
 }
 
 export const isSnapshot = value => sanitizeSnapshot(value) !== null
@@ -734,6 +746,54 @@ export const startServer = ({
       return undefined
     }
 
+    // POST /api/settings: the full settings object, validated and clamped, written atomically to
+    // <config>/todo-list/settings.json. The usual write checks and a body cap apply.
+    const handleSettings = (req, res) => {
+      if (!guardWrite(req, res)) return undefined
+      if (!/^application\/json\s*(;|$)/i.test(String(req.headers['content-type'] ?? ''))) return failWith(res, 415, 'Content-Type must be application/json')
+      const declared = Number(req.headers['content-length'])
+      if (Number.isFinite(declared) && declared > MAX_SETTINGS_BYTES) {
+        req.resume()
+
+        return failWith(res, 413, 'Body too large', { Connection: 'close' })
+      }
+      const chunks = []
+      let size = 0
+      let over = false
+      req.on('data', chunk => {
+        if (over) return
+        size += chunk.length
+        if (size <= MAX_SETTINGS_BYTES) {
+          chunks.push(chunk)
+
+          return
+        }
+        over = true
+        chunks.length = 0
+        req.pause()
+        res.once('finish', () => setTimeout(() => req.destroy(), CLOSE_GRACE_MS).unref())
+        failWith(res, 413, 'Body too large')
+      })
+      req.on('error', () => {})
+      req.on('end', () => {
+        if (over) return undefined
+        let body
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          return failWith(res, 400, 'Body is not JSON')
+        }
+        if (typeof body !== 'object' || body === null || Array.isArray(body)) return failWith(res, 400, 'Body must be an object')
+        try {
+          return send(res, 200, 'application/json', JSON.stringify({ settings: writeSettings(dir, body), defaults: DEFAULT_SETTINGS }))
+        } catch {
+          return failWith(res, 500, 'Could not save the settings')
+        }
+      })
+
+      return undefined
+    }
+
     // `ensure` asks for a code here. Only a process that read viewer.json knows the master; a browser
     // page cannot send the custom header cross-origin, and Origin must be absent.
     const handleLoginCode = (req, res) => {
@@ -837,6 +897,7 @@ export const startServer = ({
 
         return handleOps(req, res, id)
       }
+      if (req.method === 'POST' && pathname === '/api/settings') return handleSettings(req, res)
       if (req.method === 'POST' && pathname === '/api/clear-ended') return handleClearEnded(req, res)
       const removeRoute = /^\/api\/sessions\/([^/]+)\/remove$/.exec(pathname)
       if (req.method === 'POST' && removeRoute !== null) {
@@ -879,6 +940,11 @@ export const startServer = ({
         if (!authed(req)) return send(res, 401, 'text/plain; charset=utf-8', 'Unauthorized', head)
 
         return send(res, 200, 'application/json', JSON.stringify({ token: csrf }), head)
+      }
+      if (pathname === '/api/settings') {
+        if (!authed(req)) return send(res, 401, 'text/plain; charset=utf-8', 'Unauthorized', head)
+
+        return send(res, 200, 'application/json', JSON.stringify({ settings: readSettings(dir), defaults: DEFAULT_SETTINGS }), head)
       }
       const chainsRoute = /^\/api\/chains\/([^/]+)$/.exec(pathname)
       if (chainsRoute !== null) {
