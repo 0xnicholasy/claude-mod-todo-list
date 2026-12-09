@@ -1004,12 +1004,12 @@ test('GET and POST /api/settings take the write checks, clamp values and write t
     assert.equal(fs.existsSync(file), false)
     const empty = JSON.parse((await request(port, '/api/settings', { cookie })).body)
     assert.deepEqual(empty.settings, {})
-    assert.equal(empty.defaults.approvalRule.minSteps, 5)
+    assert.equal(empty.defaults.approvalRule.minSteps, 10)
     const saved = await postSettings(port, { cookie, body })
     assert.equal(saved.status, 200)
-    const stored = { approval: false, approvalRule: { minSteps: 50, nested: false, parallel: true, userSteps: true } }
+    const stored = { approval: false, approvalRule: { minSteps: 50, nested: false, parallel: false, userSteps: false } }
     assert.deepEqual(JSON.parse(saved.body).settings, stored)
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, ...stored })
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 2, ...stored })
     assert.equal(fs.statSync(file).mode & 0o777, 0o600)
     assert.deepEqual(fs.readdirSync(folder).sort(), ['sessions', 'settings.json'])
     assert.deepEqual(JSON.parse((await request(port, '/api/settings', { cookie })).body).settings, stored)

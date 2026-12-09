@@ -28,6 +28,23 @@ test('writeSettings stores validated values atomically with mode 0600 and readSe
   assert.deepEqual(readSettings(dir), stored)
   assert.equal(fs.statSync(settingsFile(dir)).mode & 0o777, 0o600)
   assert.deepEqual(fs.readdirSync(folder), ['settings.json'])
-  assert.equal(JSON.parse(fs.readFileSync(settingsFile(dir), 'utf8')).v, 1)
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile(dir), 'utf8')).v, 2)
   fs.rmSync(folder, { recursive: true, force: true })
+})
+
+const NEW_RULE = { minSteps: 10, nested: false, parallel: false, userSteps: false }
+
+test('a version 1 file is migrated on read: the old default triggers turn off and the step count rises to at least 10', () => {
+  const file = '{"v":1,"autoOpenPane":false,"approvalRule":{"minSteps":8,"nested":true,"parallel":true,"userSteps":true}}'
+  assert.deepEqual(parseSettings(file), { autoOpenPane: false, approvalRule: NEW_RULE })
+  assert.deepEqual(DEFAULT_SETTINGS.approvalRule, NEW_RULE)
+  const steps = n => parseSettings(`{"v":1,"approvalRule":{"minSteps":${n},"nested":true}}`).approvalRule.minSteps
+  assert.deepEqual([0, 1, 3, 4, 5, 20].map(steps), [0, 1, 3, 4, 10, 20])
+  assert.deepEqual(parseSettings('{"approvalRule":{"minSteps":6,"nested":true}}').approvalRule, NEW_RULE)
+})
+
+test('a version 2 file is read as it is, and the page body is not migrated', () => {
+  const rule = { minSteps: 7, nested: true, parallel: true, userSteps: true }
+  assert.deepEqual(parseSettings(JSON.stringify({ v: 2, approvalRule: rule })), { approvalRule: rule })
+  assert.deepEqual(sanitizeSettings({ approvalRule: rule }), { approvalRule: rule })
 })

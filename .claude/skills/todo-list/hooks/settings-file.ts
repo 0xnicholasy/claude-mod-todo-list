@@ -21,7 +21,7 @@ export type EffectiveSettings = {
   autoOpenPane: boolean
 }
 
-export const SETTINGS_FILE_VERSION = 1
+export const SETTINGS_FILE_VERSION = 2
 export const MAX_MIN_STEPS = 50
 
 // The file sits in the parent folder of the sessions snapshot dir.
@@ -38,6 +38,15 @@ export const clampMinSteps = (v: unknown): number | undefined => {
 }
 
 // Parses the file text. A broken file, a non-object or unknown keys give no overrides for them.
+// Version 1 files saved the old defaults (nested, parallel and user-step triggers on, 5 steps) along with the rule.
+// Turn the triggers off and raise a step count of 5 or more to at least 10; a lower count was a deliberate choice.
+export const migrateV1Rule = (rule: ApprovalRule): ApprovalRule => ({
+  minSteps: rule.minSteps < 5 ? rule.minSteps : Math.max(rule.minSteps, DEFAULT_APPROVAL_RULE.minSteps),
+  nested: false,
+  parallel: false,
+  userSteps: false,
+})
+
 export const parseSettingsFile = (text: string): SettingsOverlay => {
   let raw: unknown // JSON.parse output; every field is type-checked below.
   try {
@@ -55,12 +64,13 @@ export const parseSettingsFile = (text: string): SettingsOverlay => {
   const rule = obj.approvalRule
   if (typeof rule === 'object' && rule !== null && !Array.isArray(rule)) {
     const r = rule as Record<string, unknown> // plain object checked above; keys checked below.
-    out.approvalRule = {
+    const read: ApprovalRule = {
       minSteps: clampMinSteps(r.minSteps) ?? DEFAULT_APPROVAL_RULE.minSteps,
       nested: isBool(r.nested) ? r.nested : DEFAULT_APPROVAL_RULE.nested,
       parallel: isBool(r.parallel) ? r.parallel : DEFAULT_APPROVAL_RULE.parallel,
       userSteps: isBool(r.userSteps) ? r.userSteps : DEFAULT_APPROVAL_RULE.userSteps,
     }
+    out.approvalRule = typeof obj.v === 'number' && obj.v >= SETTINGS_FILE_VERSION ? read : migrateV1Rule(read)
   }
 
   return out

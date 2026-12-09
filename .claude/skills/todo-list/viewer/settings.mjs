@@ -5,11 +5,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 
-export const SETTINGS_VERSION = 1
+export const SETTINGS_VERSION = 2
 export const MAX_MIN_STEPS = 50
 export const DEFAULT_SETTINGS = {
   approval: true,
-  approvalRule: { minSteps: 5, nested: true, parallel: true, userSteps: true },
+  approvalRule: { minSteps: 10, nested: false, parallel: false, userSteps: false },
   enforce: true,
   openBuilder: true,
   autoOpenPane: false,
@@ -47,9 +47,24 @@ export const sanitizeSettings = raw => {
   return out
 }
 
+// Version 1 files saved the old defaults (nested, parallel and user-step triggers on, 5 steps) along with the rule.
+// Turn the triggers off and raise a step count of 5 or more to at least 10; a lower count was a deliberate choice.
+// Runs on the file read only: the page's POST body carries no version.
+export const migrateV1Rule = rule => ({
+  minSteps: rule.minSteps < 5 ? rule.minSteps : Math.max(rule.minSteps, DEFAULT_SETTINGS.approvalRule.minSteps),
+  nested: false,
+  parallel: false,
+  userSteps: false,
+})
+
 export const parseSettings = text => {
   try {
-    return sanitizeSettings(JSON.parse(text))
+    const raw = JSON.parse(text)
+    const out = sanitizeSettings(raw)
+    const current = isPlain(raw) && typeof raw.v === 'number' && raw.v >= SETTINGS_VERSION
+    if (out.approvalRule && !current) out.approvalRule = migrateV1Rule(out.approvalRule)
+
+    return out
   } catch {
     return {}
   }

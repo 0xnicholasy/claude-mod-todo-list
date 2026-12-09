@@ -17,7 +17,7 @@
 
 - **Plan tool.** Claude writes its plan as a tree through `mcp__todo-list__plan`, with parallel groups.
 - **Web viewer.** `/todo web` shows each live session's plan as a flowchart that updates as Claude works.
-- **Workflow builder.** Edit the plan on the canvas and approve it. Big plans wait for you; small ones start at once.
+- **Workflow builder.** Edit the plan on the canvas and approve it. Plans start at once; only complicated plans wait for you.
 - **Chain view.** A feature planned with `/ultraplan` shows its whole todo chain, with status and PRs.
 - **Pane and status line.** The plan tree and live activity in your terminal.
 - **Plan first.** Edit, Write, Bash and other state-changing tools wait until a plan exists.
@@ -66,7 +66,7 @@ Short forms: `/todo a`, `/todo w`, `/todo c`.
 |---|---|---|
 | `enforce` | `true` | Block state-changing tools until a plan exists. |
 | `webViewer` | `true` | Write plan snapshots for the web viewer. |
-| `approval` | `true` | Wait for your approval before Claude changes anything. |
+| `approval` | `true` | Claude waits for your approval only when its plan is complicated; small plans start at once. |
 | `openBuilder` | `true` | Open the builder when a plan needs approval. |
 | `autoOpenPane` | `false` | Open the pane at session start. |
 

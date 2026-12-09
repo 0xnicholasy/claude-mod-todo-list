@@ -9,7 +9,7 @@ const base = (): Plan => {
   const r = setPlan(emptyPlan(), 'Ship', [{ title: 'Design' }, { title: 'Build', children: [{ title: 'Write' }, { title: 'Test' }] }], 1)
   if ('error' in r) throw new Error(r.error)
 
-  return commit(emptyPlan(), r.plan, 'claude', 1)
+  return commit(emptyPlan(), r.plan, 'claude', 1, { minSteps: 0, nested: true, parallel: true, userSteps: true })
 }
 const batch = (ops: unknown, seq = 1): InboxBatch => ({ seq, at: 0, baseRev: 1, ops })
 const okOf = (o: BatchOutcome): Extract<BatchOutcome, { ok: true }> => {

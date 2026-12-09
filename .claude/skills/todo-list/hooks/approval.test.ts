@@ -192,27 +192,30 @@ test('Claude emptying an approved plan and writing a new one lands in draft', ()
 const flat = (n: number): Plan => ok(setPlan(emptyPlan(), 'P', Array.from({ length: n }, (_, i) => ({ title: `S${i + 1}` })), 1))
 const claudeWrites = (next: Plan, rule: ApprovalRule = DEFAULT_APPROVAL_RULE, prev: Plan = emptyPlan()): Plan => commit(prev, next, 'claude', 1, rule)
 
-test('3 flat steps are approved by the rule, 5 flat steps wait', () => {
-  const small = claudeWrites(flat(3))
+const STRICT: ApprovalRule = { minSteps: 10, nested: true, parallel: true, userSteps: true }
+
+test('9 flat steps are approved by the default rule, 10 wait', () => {
+  const small = claudeWrites(flat(9))
   expect(small.approval).toEqual({ state: 'approved', approvedRev: 1, approvedAt: 1, auto: true })
   expect(awaitingApproval(small, true)).toBe(false)
-  expect(claudeWrites(flat(5)).approval.state).toBe('draft')
+  expect(claudeWrites(flat(10)).approval.state).toBe('draft')
   expect(needsApproval(flat(4), DEFAULT_APPROVAL_RULE)).toBe(false)
 })
 
-test('a nested, parallel or user-owned step makes a small plan wait, and each condition can be switched off', () => {
+test('a nested, parallel or user-owned step waits only when its condition is on, and each can be switched off', () => {
   const nested = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', children: [{ title: 'A1' }] }], 1))
   const parallel = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', parallel: true, children: [{ title: 'A1' }] }], 1))
   const owned = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', owner: 'user' }], 1))
   const both = ok(setPlan(emptyPlan(), 'P', [{ title: 'A', owner: 'both' }], 1))
-  for (const p of [nested, parallel, owned, both]) expect(claudeWrites(p).approval.state).toBe('draft')
-  expect(needsApproval(nested, { ...DEFAULT_APPROVAL_RULE, nested: false })).toBe(false)
+  for (const p of [nested, parallel, owned, both]) expect(claudeWrites(p).approval.state).toBe('approved')
+  for (const p of [nested, parallel, owned, both]) expect(claudeWrites(p, STRICT).approval.state).toBe('draft')
+  expect(needsApproval(nested, { ...STRICT, nested: false })).toBe(false)
   // A parallel step needs children, so the nested condition is off too when this one is isolated.
-  expect(needsApproval(parallel, { ...DEFAULT_APPROVAL_RULE, nested: false })).toBe(true)
-  expect(needsApproval(parallel, { ...DEFAULT_APPROVAL_RULE, nested: false, parallel: false })).toBe(false)
-  expect(needsApproval(owned, { ...DEFAULT_APPROVAL_RULE, userSteps: false })).toBe(false)
-  expect(needsApproval(both, { ...DEFAULT_APPROVAL_RULE, userSteps: false })).toBe(false)
-  expect(claudeWrites(owned, { ...DEFAULT_APPROVAL_RULE, userSteps: false }).approval.state).toBe('approved')
+  expect(needsApproval(parallel, { ...STRICT, nested: false })).toBe(true)
+  expect(needsApproval(parallel, { ...STRICT, nested: false, parallel: false })).toBe(false)
+  expect(needsApproval(owned, { ...STRICT, userSteps: false })).toBe(false)
+  expect(needsApproval(both, { ...STRICT, userSteps: false })).toBe(false)
+  expect(claudeWrites(owned, { ...STRICT, userSteps: false }).approval.state).toBe('approved')
 })
 
 test('minSteps 0 and 1 make every plan wait, and an empty plan never needs approval', () => {
@@ -221,37 +224,49 @@ test('minSteps 0 and 1 make every plan wait, and an empty plan never needs appro
   expect(needsApproval(emptyPlan(), { ...DEFAULT_APPROVAL_RULE, minSteps: 0 })).toBe(false)
 })
 
-test('mirrored TodoWrite and Task steps count toward minSteps, but not toward nesting, parallel or owners', () => {
+test('minSteps counts work steps: group headings do not count, so 3 groups of 3 (12 nodes) is auto-approved and 10 work steps waits', () => {
+  const group = (n: number) => ({ title: `G${n}`, parallel: true, children: [1, 2, 3].map(i => ({ title: `G${n}.${i}` })) })
+  const grouped = ok(setPlan(emptyPlan(), 'P', [group(1), group(2), group(3)], 1))
+  expect(grouped.nodes.length).toBe(12)
+  expect(claudeWrites(grouped).approval).toEqual({ state: 'approved', approvedRev: 1, approvedAt: 1, auto: true })
+  const ten = ok(setPlan(emptyPlan(), 'P', [group(1), group(2), group(3), { title: 'Last' }], 1))
+  expect(claudeWrites(ten).approval.state).toBe('draft')
+})
+
+test('mirrored TodoWrite and Task steps are flat work steps that count toward minSteps, but not toward nesting, parallel or owners', () => {
   const base = flat(2)
   const mirror = (count: number) => ({
     ...base,
     nodes: [
       ...base.nodes,
-      ...Array.from({ length: count }, (_, i) => ({ ...base.nodes[0]!, id: `m${i}`, title: `M${i}`, source: 'todo' as const, parentId: i === 0 ? base.nodes[0]!.id : null, parallel: true, owner: 'user' as const })),
+      ...Array.from({ length: count }, (_, i) => ({ ...base.nodes[0]!, id: `m${i}`, title: `M${i}`, source: 'todo' as const, parentId: null, parallel: true, owner: 'user' as const })),
     ],
   })
-  expect(needsApproval(mirror(2), DEFAULT_APPROVAL_RULE)).toBe(false)
-  expect(needsApproval(mirror(3), DEFAULT_APPROVAL_RULE)).toBe(true)
+  const rule = { ...STRICT, minSteps: 5 }
+  expect(needsApproval(mirror(2), rule)).toBe(false)
+  expect(needsApproval(mirror(3), rule)).toBe(true)
+  expect(needsApproval(mirror(7), DEFAULT_APPROVAL_RULE)).toBe(false)
+  expect(needsApproval(mirror(8), DEFAULT_APPROVAL_RULE)).toBe(true)
 })
 
 test('an auto-approved plan stays so through small changes and becomes a draft when an add grows it past the rule', () => {
-  const auto = claudeWrites(flat(3))
+  const auto = claudeWrites(flat(8))
   const renamed = commit(auto, ok(updateNodes(auto, [{ id: '1', title: 'Renamed' }], 2, 'claude')), 'claude', 2, DEFAULT_APPROVAL_RULE)
   expect(renamed.approval).toEqual({ state: 'approved', approvedRev: 2, approvedAt: 2, auto: true })
-  const four = commit(renamed, ok(addNodes(renamed, null, [{ title: 'S4' }], 3)), 'claude', 3, DEFAULT_APPROVAL_RULE)
-  expect(four.approval.state).toBe('approved')
-  const five = commit(four, ok(addNodes(four, null, [{ title: 'S5' }], 4)), 'claude', 4, DEFAULT_APPROVAL_RULE)
-  expect(five.approval.state).toBe('draft')
-  expect(five.approval.auto).toBeUndefined()
+  const nine = commit(renamed, ok(addNodes(renamed, null, [{ title: 'S9' }], 3)), 'claude', 3, DEFAULT_APPROVAL_RULE)
+  expect(nine.approval.state).toBe('approved')
+  const ten = commit(nine, ok(addNodes(nine, null, [{ title: 'S10' }], 4)), 'claude', 4, DEFAULT_APPROVAL_RULE)
+  expect(ten.approval.state).toBe('draft')
+  expect(ten.approval.auto).toBeUndefined()
 })
 
 test('a plan the user approved keeps pure adds, and a content change that leaves it small is approved by the rule again', () => {
-  const drafted = claudeWrites(flat(5))
+  const drafted = claudeWrites(flat(10))
   const done = approvePlan(drafted, drafted.rev, 2)
   if ('error' in done) throw new Error(done.error)
   const mine = done.plan
   expect(mine.approval.auto).toBeUndefined()
-  const added = commit(mine, ok(addNodes(mine, null, [{ title: 'S6' }], 3)), 'claude', 3, DEFAULT_APPROVAL_RULE)
+  const added = commit(mine, ok(addNodes(mine, null, [{ title: 'S11' }], 3)), 'claude', 3, DEFAULT_APPROVAL_RULE)
   expect(added.approval).toEqual(mine.approval)
   expect(added.nodes.some(n => n.addedAfterApproval === true)).toBe(true)
   const shrunk = commit(mine, ok(setPlan(mine, 'P', [{ title: 'One' }], 4)), 'claude', 4, DEFAULT_APPROVAL_RULE)

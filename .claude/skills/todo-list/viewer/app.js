@@ -1926,7 +1926,7 @@ const fillSettings = dialog => {
     steps.addEventListener('change', () => {
       steps.value = String(values.approvalRule.minSteps)
     })
-    stepsRow.append(el('span', 'set-label', 'Only when the plan has at least this many steps (0 = always)'), steps)
+    stepsRow.append(el('span', 'set-label', 'Only when the plan has at least this many work steps (0 = always)'), steps)
     const nested = setting('or has nested steps', 'nested', true)
     const parallel = setting('or has parallel steps', 'parallel', true)
     const mine = setting('or has steps owned by you', 'userSteps', true)

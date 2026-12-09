@@ -112,15 +112,17 @@ const markAdded = (prev: Plan, next: Plan): PlanNode[] => {
 // Returns `prev` itself when nothing changed.
 export type ApprovalRule = { minSteps: number; nested: boolean; parallel: boolean; userSteps: boolean }
 
-export const DEFAULT_APPROVAL_RULE: ApprovalRule = { minSteps: 5, nested: true, parallel: true, userSteps: true }
+export const DEFAULT_APPROVAL_RULE: ApprovalRule = { minSteps: 10, nested: false, parallel: false, userSteps: false }
 
-// True when the plan is long or complicated enough to wait for the user. Every step counts toward
-// minSteps, mirrored TodoWrite/Task steps included, so a long task list cannot skip the wait by
-// arriving through TodoWrite; nesting, parallel groups and owners are read from Claude's own plan
-// steps only. minSteps 0 or 1 makes every non-empty plan wait.
+// True when the plan is complicated enough to wait for the user. minSteps counts work steps (leaf
+// nodes; group headings do not count), mirrored TodoWrite/Task steps included, so a long task list
+// cannot skip the wait by arriving through TodoWrite. The nested, parallel and user-step triggers read
+// Claude's own plan steps only and are off by default. minSteps 0 or 1 makes every non-empty plan wait.
 export const needsApproval = (plan: Plan, rule: ApprovalRule): boolean => {
   if (plan.nodes.length === 0) return false
-  if (plan.nodes.length >= rule.minSteps) return true
+  const groups = new Set(plan.nodes.map(n => n.parentId).filter((id): id is string => id !== null))
+  const workSteps = plan.nodes.filter(n => !groups.has(n.id)).length
+  if (workSteps >= rule.minSteps) return true
   const own = plan.nodes.filter(n => n.source === 'plan')
   if (rule.nested && own.some(n => n.parentId !== null)) return true
   if (rule.parallel && own.some(n => n.parallel === true)) return true
@@ -185,7 +187,7 @@ export const approvalWaitText = (webViewer: boolean, empty = false): string =>
     ? 'The plan is empty and still waits for the user, so the work stays blocked. Write a new plan with op "set", then end your turn and ask the user to approve it. The user can also type /todo clear to drop the empty plan.'
     : `The plan is waiting for the user's approval. Do not start the work. End your turn now: summarize the plan in one or two lines and ask the user to review and approve it. ${webViewer ? HOW_TO_APPROVE : HOW_TO_APPROVE_NO_VIEWER}`
 
-export const AUTO_APPROVED_TEXT = 'This plan is small, so it needs no approval from the user. Start the work now.'
+export const AUTO_APPROVED_TEXT = 'This plan needs no approval from the user. Start the work now.'
 
 export const DRAFT_TOOL_NOTE = approvalWaitText(true)
 

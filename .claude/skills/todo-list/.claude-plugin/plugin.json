@@ -1,6 +1,6 @@
 {
   "name": "todo-list",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "description": "Plan trees written by Claude through a plan tool, shown as a live flowchart in a local web viewer that doubles as a workflow builder (edit, assign owners, approve before Claude starts), a terminal pane and a status line.",
   "author": {
     "name": "0xnicholasy",
@@ -40,7 +40,7 @@
     "approval": {
       "type": "boolean",
       "title": "Wait for plan approval",
-      "description": "Claude waits for you to approve its plan in the workflow builder before it changes anything",
+      "description": "Claude waits for your approval only when its plan is complicated; small plans start at once",
       "default": true
     },
     "openBuilder": {

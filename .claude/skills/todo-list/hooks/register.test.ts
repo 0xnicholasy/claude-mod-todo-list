@@ -20,7 +20,10 @@ const SET = {
   title: 'Add README section',
   nodes: [{ title: 'Draft', children: [{ title: 'Outline' }, { title: 'Write' }] }, { title: 'Review' }],
 }
+// The settings file is not read with the web viewer off, so those tests run on the default rule and need a plan of 10 work steps.
+const BIG_SET = { tool: TOOL, op: 'set', title: 'Big plan', nodes: Array.from({ length: 10 }, (_, i) => ({ title: `Step ${i + 1}` })) }
 const SHOW = { tool: TOOL, op: 'show' }
+const STRICT_SETTINGS = '{"v":2,"approvalRule":{"minSteps":5,"nested":true,"parallel":true,"userSteps":true}}'
 
 // The tool_use_id the harness gave each main-loop call, oldest first. The end of a call is matched to
 // its start by this id, so a test ends a call with the id the harness assigned (see `finish`).
@@ -56,7 +59,7 @@ const setup = (on: On): { logs: string[]; statuses: Array<string | undefined> } 
   const logs: string[] = []
   const statuses: Array<string | undefined> = []
   seenIds = []
-  env = {}
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
   files = []
   disk = {}
   commands = []
@@ -89,8 +92,11 @@ const setup = (on: On): { logs: string[]; statuses: Array<string | undefined> } 
 
     return { value: undefined }
   })
-  on('fs.exists', async (_$, e) => ({ value: disk[e.path] !== undefined }))
-  on('fs.read', async (_$, e) => ({ value: disk[e.path] ?? '' }))
+  // Most tests below are about the draft and approved mechanics, so unless a test writes its own settings file the
+  // mod finds one with the strict rule of version 1 (small, nested, parallel and user-owned plans wait).
+  const isSettings = (path: string): boolean => path.endsWith('/todo-list/settings.json')
+  on('fs.exists', async (_$, e) => ({ value: disk[e.path] !== undefined || isSettings(e.path) }))
+  on('fs.read', async (_$, e) => ({ value: disk[e.path] ?? (isSettings(e.path) ? STRICT_SETTINGS : '') }))
   on('tool.call', async (_$, e, next) => {
     seenIds.push(e.tool_use_id)
 
@@ -911,7 +917,7 @@ test('gate: emptying a plan that waits for approval does not let Edit through', 
   await gateSetup($, on)
   // The settings file makes every plan wait, so a one-step plan is a draft.
   env = { CLAUDE_CONFIG_DIR: '/cfg' }
-  disk['/cfg/todo-list/settings.json'] = '{"approvalRule":{"minSteps":0}}'
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"approvalRule":{"minSteps":0,"nested":false,"parallel":false,"userSteps":false}}'
   await $.turn.start({ text: 'edit a file', turnId: 't1' })
   await $.tool.call({ tool: TOOL, op: 'set', title: 'T', nodes: [{ title: 'A' }] })
   expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
@@ -1661,7 +1667,7 @@ test('the Approve item shows with the web viewer off, and a plan that is not wai
   const empty = await mountPane($)
   expect(await empty.find({ key: 'viewer-approve' })).toBeUndefined()
   await empty.unmount()
-  await $.tool.call(SET)
+  await $.tool.call(BIG_SET)
   const ui = await mountPane($)
   expect(await ui.find({ key: 'viewer-approve' })).toBeDefined()
   expect(await ui.find({ key: 'viewer-open' })).toBeUndefined()
@@ -1771,7 +1777,7 @@ test('a small plan does not deny Edit, a big one does, and the settings file cha
   expect(String(big.result)).toContain("waiting for the user's approval")
   expect(String((await $.tool.call(EDIT)).deny)).toContain('waiting for the user')
   // The file raises the threshold to 8 steps: the next change of the same plan no longer waits.
-  disk['/cfg/todo-list/settings.json'] = '{"approvalRule":{"minSteps":8}}'
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"approvalRule":{"minSteps":8,"nested":true,"parallel":true,"userSteps":true}}'
   const again = await $.tool.call({ tool: TOOL, op: 'set', title: 'Big again', nodes: five })
   expect(String(again.result)).toContain('needs no approval')
   expect((await $.tool.call(EDIT)).deny).toBeUndefined()

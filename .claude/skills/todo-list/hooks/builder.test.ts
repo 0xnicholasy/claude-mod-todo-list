@@ -10,6 +10,8 @@ const INBOX = `${DIR}/sess-1.inbox.jsonl`
 const ACK = `${DIR}/sess-1.ack.json`
 const URL = 'http://127.0.0.1:47390/?c=abcdefghij0123456789_-ABCDEF'
 const SET = { tool: TOOL, op: 'set', title: 'Ship', nodes: [{ title: 'Design' }, { title: 'Build', owner: 'user' }] }
+// The settings file is not read with the web viewer off, so those tests run on the default rule and need a plan of 10 work steps.
+const BIG_SET = { tool: TOOL, op: 'set', title: 'Ship', nodes: Array.from({ length: 10 }, (_, i) => ({ title: `Step ${i + 1}` })) }
 const EDIT = { tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' } as const
 
 type World = {
@@ -25,6 +27,8 @@ type World = {
   suggested: string[]
   suggestRefusals: number
 }
+
+const STRICT_SETTINGS = '{"v":2,"approvalRule":{"minSteps":5,"nested":true,"parallel":true,"userSteps":true}}'
 
 // The world beneath the mod. `disk` is what $.fs reads back; the viewer's inbox is a line in it.
 const world = (on: On): World => {
@@ -45,8 +49,11 @@ const world = (on: On): World => {
 
     return { value: undefined }
   })
-  on('fs.exists', async (_$, e) => ({ value: w.disk[e.path] !== undefined }))
-  on('fs.read', async (_$, e) => ({ value: w.disk[e.path] ?? '' }))
+  // These tests are about the draft and approved mechanics, so the mod finds a settings file with the strict rule of
+  // version 1 (small, nested, parallel and user-owned plans wait) unless a test writes its own.
+  const isSettings = (path: string): boolean => path.endsWith('/todo-list/settings.json')
+  on('fs.exists', async (_$, e) => ({ value: w.disk[e.path] !== undefined || isSettings(e.path) }))
+  on('fs.read', async (_$, e) => ({ value: w.disk[e.path] ?? (isSettings(e.path) ? STRICT_SETTINGS : '') }))
   on('session.append', async (_$, e, next) => {
     w.rows.push(JSON.stringify(e.message.content))
 
@@ -381,7 +388,7 @@ test('H4: files elsewhere that share the builder file names, or text that mentio
 
 test('H12: with the web viewer off the wait text names only /todo approve', { options: { webViewer: false } }, async ($, on) => {
   await start($, on)
-  await $.tool.call(SET)
+  await $.tool.call(BIG_SET)
   const out = await $.tool.call(EDIT)
   expect(String(out.deny)).toContain('/todo approve')
   expect(String(out.deny)).not.toContain('/todo web')
