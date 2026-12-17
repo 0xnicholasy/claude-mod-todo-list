@@ -1,3 +1,5 @@
+import { PANE_MAX_ROWS } from './tree'
+
 // Where the plan shows: the Plan pane, which the host seats (docked on the right in a wide fullscreen terminal,
 // otherwise above the prompt), or this plugin's row of the AbovePrompt band, which sits above the prompt at every
 // width. The host offers no way to force the dock, so there is no "right" position. Pure logic only.
@@ -16,9 +18,11 @@ export const isPosition = (value: unknown): value is PanelPosition => value === 
 export const bandVisible = (input: { mode: PanelPosition; shown: boolean; hasSurvey: boolean }): boolean =>
   input.mode === 'bottom' && input.shown && !input.hasSurvey
 
-// Tree lines the band can draw: the rows it may take less the footer and the frame's two border rows, never under 1.
+// Tree lines the band can draw. Like the pane, the body (tree lines and footer) takes at most PANE_MAX_ROWS rows,
+// so outside fullscreen the band does not fill the terminal. The frame's two border rows come off the rows it may
+// take, the footer comes off the body, and the result is never under 1.
 export const bandLineBudget = (input: { bodyRows: number | undefined; maxRows: number; footerRows: number; frameRows: number }): number =>
-  Math.max(1, (input.bodyRows ?? input.maxRows) - input.footerRows - input.frameRows)
+  Math.max(1, Math.min(PANE_MAX_ROWS, (input.bodyRows ?? input.maxRows) - input.frameRows) - input.footerRows)
 
 // What to do when the effective position changed mid-session (the settings file is re-read at each turn).
 // To bottom: an open pane closes and the band shows. To auto: a shown band hides and the pane opens.
@@ -38,3 +42,18 @@ export const CLOSE_LABEL = 'Close'
 // The frame takes 2 rows (top and bottom border) and 4 columns (border and one cell of padding on each side).
 export const FRAME_ROWS = 2
 export const FRAME_COLUMNS = 4
+
+// The frame is drawn by hand, not with a Box border and an absolute close mark: an absolute Box takes no pointer of
+// its own and is clipped by the band, so a × placed on the border could not be clicked. Each helper returns text
+// for one part of the frame; a width under the frame's own cells gives no dashes, never a negative repeat.
+const dashes = (count: number): string => '─'.repeat(Math.max(0, count))
+
+// The top border runs `╭` and dashes, then the × (1 cell), then `─╮`: one border cell sits between × and corner.
+export const topBorderLeft = (width: number): string => `╭${dashes(width - 4)}`
+export const TOP_BORDER_RIGHT = '─╮'
+
+export const bottomBorder = (width: number): string => `╰${dashes(width - 2)}╯`
+
+// One border cell and one cell of padding, for each body line: `│ ` on the left, ` │` on the right.
+export const sideLines = (rows: number, side: 'left' | 'right'): string[] =>
+  Array.from({ length: Math.max(0, rows) }, () => (side === 'left' ? '│ ' : ' │'))

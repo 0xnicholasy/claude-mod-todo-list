@@ -27,7 +27,7 @@ import {
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
 import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
-import { BAND_SHOWN_TEXT, bandLineBudget, bandVisible, CLOSE_GLYPH, CLOSE_LABEL, FRAME_COLUMNS, FRAME_ROWS, parsePosition, switchActions } from './position'
+import { BAND_SHOWN_TEXT, bandLineBudget, bandVisible, bottomBorder, CLOSE_GLYPH, CLOSE_LABEL, FRAME_COLUMNS, FRAME_ROWS, parsePosition, sideLines, switchActions, TOP_BORDER_RIGHT, topBorderLeft } from './position'
 import { effectiveSettings, guardsWeakened, parseSettingsFile, settingsFilePath, weakenedText } from './settings-file'
 import type { EffectiveSettings, SettingsOverlay } from './settings-file'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer } from './snapshot'
@@ -537,6 +537,8 @@ async function openPane($: EngineInterface, resize = false): Promise<void> {
 // The fit is recorded first: the re-open redraws the pane, and that render must find the same
 // fit and stop. A pane the person closed is not listed and is left closed.
 async function refitPane($: EngineInterface, fit: PaneFit): Promise<void> {
+  // A refit racing a switch to bottom must not reopen the pane next to the band.
+  if ((await read($, settings)).panelPosition === 'bottom') return
   if (!(await $.ui.panes()).some(pane => pane.id === PANE)) return
   await update($, paneFit, () => fit)
   await $.ui.close({ id: PANE })
@@ -1515,6 +1517,22 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The Plan pane outlasts /clear on the host, but atoms reset, so the band's shown flag and the
+  // settings (the position) are put back after the swap to match.
+  on('session.load', async ($, e, next) => {
+    const wasShown = await guard($, 'session.load', false, () => read($, bandShown))
+    const result = await next(e)
+    if (wasShown) {
+      await guard($, 'session.load restore', undefined, async () => {
+        await loadSettingsFile($, webViewer)
+        await syncSettings($, current)
+        await update($, bandShown, () => true)
+      })
+    }
+
+    return result
+  })
+
   on('session.end', async ($, e, next) => {
     await endSnapshot($)
     if (e.reason === 'clear') {
@@ -1718,22 +1736,42 @@ export const register: Register = (on, options) => {
       () => next(e),
       async () => {
         const { Box, Text, Button } = $.ui.resolve(e)
-        // The frame imitates the inline pane: a dim round border and one cell of padding each side. The tree
-        // takes what is left inside it, and the × sits on the top border row.
-        const width = Math.max(1, (e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH) - FRAME_COLUMNS)
+        // The frame imitates the inline pane: a dim round border and one cell of padding each side. It is drawn
+        // by hand, all in the flow, because an absolute Box takes no pointer and the band clips it, so a × placed
+        // on the border could not be clicked. The tree takes what is left inside it.
+        const frameWidth = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
+        const width = Math.max(1, frameWidth - FRAME_COLUMNS)
         const { p, a, footer, footerRows } = await planParts($, { width, bodyRows: e.props.scroll?.bodyRows ?? 0, focused: false, agentView: e.props.view?.agentId !== undefined })
         const maxLines = bandLineBudget({ bodyRows: e.props.scroll?.bodyRows, maxRows: e.props.maxRows, footerRows, frameRows: FRAME_ROWS })
+        // The side columns need one cell per body row: the tree lines planTree draws, and the footer row.
+        const bodyLines = buildTree(p, a, { maxLines, width, accent: DEFAULT_ACCENT }).length + footerRows
+        const closePress = (): void => void guard($, 'band close', undefined, () => update($, bandShown, () => false))
 
-        // Offsets count from the parent's padding box, just inside the border: top -1 is the border row, and
-        // right 1 leaves one border cell between the × and the corner.
         return (
-          <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
-            {planTree($, e, { p, a, maxLines, width, footer, focused: false })}
-            <Box key="band-close" position="absolute" top={-1} right={1}>
-              <Button key="band-close-button" plain label={CLOSE_LABEL} onPress={() => void guard($, 'band close', undefined, () => update($, bandShown, () => false))}>
+          <Box flexDirection="column">
+            <Box key="band-top">
+              <Text dimColor>{topBorderLeft(frameWidth)}</Text>
+              <Button key="band-close-button" plain label={CLOSE_LABEL} onPress={closePress}>
                 <Text dimColor>{CLOSE_GLYPH}</Text>
               </Button>
+              <Text dimColor>{TOP_BORDER_RIGHT}</Text>
             </Box>
+            <Box key="band-body">
+              <Box key="band-left" flexDirection="column">
+                {sideLines(bodyLines, 'left').map((text, i) => (
+                  <Text key={`left-${i}`} dimColor>{text}</Text>
+                ))}
+              </Box>
+              <Box key="band-tree" width={width} flexDirection="column">
+                {planTree($, e, { p, a, maxLines, width, footer, focused: false })}
+              </Box>
+              <Box key="band-right" flexDirection="column">
+                {sideLines(bodyLines, 'right').map((text, i) => (
+                  <Text key={`right-${i}`} dimColor>{text}</Text>
+                ))}
+              </Box>
+            </Box>
+            <Text dimColor>{bottomBorder(frameWidth)}</Text>
           </Box>
         )
       },
