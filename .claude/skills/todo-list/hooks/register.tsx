@@ -187,7 +187,12 @@ async function switchPosition($: EngineInterface, mode: Settings['panelPosition'
   const act = switchActions({ mode, bandShown: shown, paneOpen: panes.some(pane => pane.id === PANE) })
   if (act.closePane) await $.ui.close({ id: PANE })
   if (act.bandShown !== undefined) await update($, bandShown, () => act.bandShown === true)
-  if (act.openPane) await openPane($)
+  if (act.openPane) {
+    await openPane($)
+    // The host places a pane at any width only when the open answers the person's input. This open does not
+    // when it comes from a plan tool call, so arm the next prompt to open it again if it is still unplaced.
+    if (!(await $.ui.panes()).some(pane => pane.id === PANE && pane.isPlaced)) await update($, firstPromptOpen, () => 'armed')
+  }
 }
 
 // Reads <config>/todo-list/settings.json into the overlay atom. A missing file means no overrides; a
@@ -1238,11 +1243,11 @@ async function afterTool(
 // (approve, web viewer) sized to the width. `bodyRows` 0 means unknown.
 async function planParts(
   $: EngineInterface,
-  input: { width: number; bodyRows: number; focused: boolean; agentView: boolean },
+  input: { width: number; bodyRows: number; focused: boolean; agentView: boolean; webViewer: boolean },
 ) {
   const [p, a, address, view] = await Promise.all([read($, plan), read($, activity), read($, viewerAddress), approvalView($)])
   const pending = view.pending && !view.empty
-  const footer = footerModel({ webViewer: (await read($, settings)).webViewer, pending, agentView: input.agentView, port: address?.port ?? null, width: input.width, bodyRows: input.bodyRows, focused: input.focused })
+  const footer = footerModel({ webViewer: input.webViewer, pending, agentView: input.agentView, port: address?.port ?? null, width: input.width, bodyRows: input.bodyRows, focused: input.focused })
 
   return { p, a, footer, footerRows: footer === null ? 0 : FOOTER_ROWS }
 }
@@ -1641,6 +1646,9 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    // A position switch made between prompts is applied here, where an open counts as asked.
+    await guard($, 'settings file', undefined, () => loadSettingsFile($, webViewer))
+    await guard($, 'settings', undefined, () => syncSettings($, current))
     await guard($, 'first prompt open', undefined, async () => {
       if ((await read($, firstPromptOpen)) !== 'armed') return
       await update($, firstPromptOpen, () => 'done')
@@ -1699,7 +1707,7 @@ export const register: Register = (on, options) => {
         // Hotkeys press only while the pane holds focus; from the prompt `/todo w` and `/todo c` do.
         // The footer names whichever works where the keyboard is.
         const focused = e.props.isFocused
-        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows, focused, agentView: e.props.view?.agentId !== undefined })
+        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows, focused, agentView: e.props.view?.agentId !== undefined, webViewer })
         // The footer's row comes out of the tree's budget, never out of the current step.
         const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
         // The host keeps the size a pane opened at, and a change of height alone does not redraw
@@ -1741,7 +1749,7 @@ export const register: Register = (on, options) => {
         // on the border could not be clicked. The tree takes what is left inside it.
         const frameWidth = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
         const width = Math.max(1, frameWidth - FRAME_COLUMNS)
-        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows: e.props.scroll?.bodyRows ?? 0, focused: false, agentView: e.props.view?.agentId !== undefined })
+        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows: e.props.scroll?.bodyRows ?? 0, focused: false, agentView: e.props.view?.agentId !== undefined, webViewer })
         const maxLines = bandLineBudget({ bodyRows: e.props.scroll?.bodyRows, maxRows: e.props.maxRows, footerRows, frameRows: FRAME_ROWS })
         // The side columns need one cell per body row: the tree lines planTree draws, and the footer row.
         const bodyLines = buildTree(p, a, { maxLines, width, accent: DEFAULT_ACCENT }).length + footerRows

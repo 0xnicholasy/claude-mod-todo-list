@@ -1886,3 +1886,54 @@ test('a settings file that switches to bottom closes the open pane and shows the
   expect(calls).toContain('close todo')
   expect(await drawBand($)).toContain('Outline')
 })
+
+test('a switch to auto made between prompts is applied at prompt.submit, where the open is asked', { options: { approval: false, panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  let placed = false
+  on('ui.panes', async () => ({ value: placed ? [{ id: 'todo', title: 'Plan', isShown: true, isFocused: false, isPlaced: true }] : [] }))
+  const opened: string[] = []
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+    placed = true
+
+    return { value: { isPlaced: true as const } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  await $.command.run(todo(''))
+  expect(await drawBand($)).toContain('Outline')
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"panelPosition":"auto"}'
+  await $.prompt.submit({ text: 'go', wait: false, origin: USER })
+  expect(opened).toEqual(['todo'])
+  expect(await drawBand($)).not.toContain('Outline')
+})
+
+test('a switch to auto whose open stays unplaced arms the next prompt to open it again', { options: { approval: false, panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  let listed = false
+  on('ui.panes', async () => ({ value: listed ? [{ id: 'todo', title: 'Plan', isShown: true, isFocused: false, isPlaced: false }] : [] }))
+  const opened: string[] = []
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+    listed = true
+
+    return { value: { isPlaced: false as const, reason: 'narrow' } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  await $.command.run(todo(''))
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"panelPosition":"auto"}'
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  expect(opened).toEqual(['todo'])
+  await $.prompt.submit({ text: 'go', wait: false, origin: USER })
+  expect(opened).toEqual(['todo', 'todo'])
+})
