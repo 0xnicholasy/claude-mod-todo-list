@@ -2,6 +2,7 @@ import type { ActivityPhase, ActivityState, Plan, PlanActor, PlanApproval, PlanO
 import { approvalOf } from './approval'
 import { MAX_DETAIL, MAX_DONE_WHEN, orderOf } from './plan'
 import { clean, cleanBlock } from './sanitize'
+import type { PanelPosition } from './position'
 import { DEFAULT_ACCENT } from './tree'
 
 // The record each session writes for the web viewer. Versioned so the viewer can skip a shape it
@@ -52,7 +53,7 @@ export type Snapshot = {
 // The settings this session acts on (plugin options overlaid by the viewer's settings file). The
 // Settings page shows them for every key the file leaves unset, so it never shows a default the
 // session does not use.
-export type SnapshotSettings = { approval: boolean; enforce: boolean; openBuilder: boolean; autoOpenPane: boolean }
+export type SnapshotSettings = { approval: boolean; enforce: boolean; openBuilder: boolean; autoOpenPane: boolean; panelPosition: PanelPosition }
 
 export type SnapshotInput = {
   sessionId: string
@@ -194,6 +195,7 @@ export const toSnapshot = (input: SnapshotInput): Snapshot => ({
     enforce: input.settings.enforce,
     openBuilder: input.settings.openBuilder,
     autoOpenPane: input.settings.autoOpenPane,
+    panelPosition: input.settings.panelPosition,
   },
   ...(input.lastAck !== undefined && input.lastAck !== null
     ? { lastAck: { seq: input.lastAck.seq, ok: input.lastAck.ok, ...(input.lastAck.error !== undefined ? { error: clip(input.lastAck.error) } : {}), ...(input.lastAck.warning !== undefined ? { warning: clip(input.lastAck.warning) } : {}) } }

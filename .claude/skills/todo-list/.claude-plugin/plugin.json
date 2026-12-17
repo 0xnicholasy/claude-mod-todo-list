@@ -1,6 +1,6 @@
 {
   "name": "todo-list",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Plan trees written by Claude through a plan tool, shown as a live flowchart in a local web viewer that doubles as a workflow builder (edit, assign owners, approve before Claude starts), a terminal pane and a status line.",
   "author": {
     "name": "0xnicholasy",
@@ -36,6 +36,13 @@
       "title": "Open pane automatically",
       "description": "Open the plan pane in the terminal at session start",
       "default": false
+    },
+    "panelPosition": {
+      "type": "string",
+      "title": "Plan panel position",
+      "description": "auto: the host places the pane (docked on the right in a wide fullscreen terminal, otherwise above the prompt). bottom: always show the plan above the prompt",
+      "options": ["auto", "bottom"],
+      "default": "auto"
     },
     "approval": {
       "type": "boolean",

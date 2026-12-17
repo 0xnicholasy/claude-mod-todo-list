@@ -69,6 +69,7 @@ Short forms: `/todo a`, `/todo w`, `/todo c`.
 | `approval` | `true` | Claude waits for your approval only when its plan is complicated; small plans start at once. |
 | `openBuilder` | `true` | Open the builder when a plan needs approval. |
 | `autoOpenPane` | `false` | Open the pane at session start. |
+| `panelPosition` | `auto` | `auto`: Claude Code seats the pane. `bottom`: always show the plan above the prompt. |
 
 Set them at install (`--config enforce=false`) or on the viewer's Settings page.
 

@@ -1940,6 +1940,11 @@ dialog.settings {
   cursor: default;
 }
 
+.set-select {
+  width: auto;
+  min-width: 110px;
+}
+
 .set-switch {
   appearance: none;
   position: relative;

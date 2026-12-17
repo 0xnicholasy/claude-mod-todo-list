@@ -1831,6 +1831,22 @@ const settingToggle = (label, checked, onChange) => {
   return { row, input }
 }
 
+// A two-option choice in the same row layout as a toggle.
+const settingChoice = (label, current, options, onChange) => {
+  const row = el('label', 'set-row')
+  const input = el('select', 'set-select')
+  for (const [value, text] of options) {
+    const option = el('option', null, text)
+    option.value = value
+    input.append(option)
+  }
+  input.value = current
+  input.addEventListener('change', () => onChange(input.value))
+  row.append(el('span', 'set-label', label), input)
+
+  return { row, input }
+}
+
 const buildSettings = () => {
   const dialog = el('dialog', 'help settings')
   dialog.setAttribute('aria-label', 'Settings')
@@ -1936,7 +1952,17 @@ const fillSettings = dialog => {
     const enforce = setting('Require a plan before Claude changes files', 'enforce', false)
     const builder = setting('Open the builder when a plan needs approval', 'openBuilder', false)
     const pane = setting('Open the pane at session start', 'autoOpenPane', false)
-    form.append(wait.row, group, enforce.row, builder.row, pane.row)
+    const position = settingChoice(
+      'Panel position (Auto lets Claude Code seat the pane; Bottom always shows the plan above the prompt)',
+      values.panelPosition === 'bottom' ? 'bottom' : 'auto',
+      [['auto', 'Auto'], ['bottom', 'Bottom']],
+      value => {
+        values.panelPosition = value
+        stored.panelPosition = value
+        save(true)
+      },
+    )
+    form.append(wait.row, group, enforce.row, builder.row, pane.row, position.row)
     refresh()
   }
   fetch('/api/settings')

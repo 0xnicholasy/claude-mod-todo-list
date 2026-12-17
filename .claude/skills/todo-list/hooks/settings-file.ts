@@ -1,5 +1,7 @@
 import { DEFAULT_APPROVAL_RULE } from './approval'
 import type { ApprovalRule } from './approval'
+import { isPosition } from './position'
+import type { PanelPosition } from './position'
 
 // The settings the person changes in the web viewer, kept in `<config>/todo-list/settings.json`
 // beside viewer.json. Every key is optional; a key that is missing or invalid means "use the
@@ -10,6 +12,7 @@ export type SettingsOverlay = {
   enforce?: boolean
   openBuilder?: boolean
   autoOpenPane?: boolean
+  panelPosition?: PanelPosition
 }
 
 export type EffectiveSettings = {
@@ -19,6 +22,7 @@ export type EffectiveSettings = {
   enforce: boolean
   approvalRule: ApprovalRule
   autoOpenPane: boolean
+  panelPosition: PanelPosition
 }
 
 export const SETTINGS_FILE_VERSION = 2
@@ -61,6 +65,7 @@ export const parseSettingsFile = (text: string): SettingsOverlay => {
   if (isBool(obj.enforce)) out.enforce = obj.enforce
   if (isBool(obj.openBuilder)) out.openBuilder = obj.openBuilder
   if (isBool(obj.autoOpenPane)) out.autoOpenPane = obj.autoOpenPane
+  if (isPosition(obj.panelPosition)) out.panelPosition = obj.panelPosition
   const rule = obj.approvalRule
   if (typeof rule === 'object' && rule !== null && !Array.isArray(rule)) {
     const r = rule as Record<string, unknown> // plain object checked above; keys checked below.
@@ -84,6 +89,7 @@ export const effectiveSettings = (options: EffectiveSettings, overlay: SettingsO
   enforce: overlay.enforce ?? options.enforce,
   approvalRule: overlay.approvalRule ?? options.approvalRule,
   autoOpenPane: overlay.autoOpenPane ?? options.autoOpenPane,
+  panelPosition: overlay.panelPosition ?? options.panelPosition,
 })
 
 // What a newly read file weakens compared with the last read: approval or enforcement turned off, or

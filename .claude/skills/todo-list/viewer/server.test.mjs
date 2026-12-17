@@ -1024,6 +1024,8 @@ test('a v2 snapshot passes its four session settings on, and drops a malformed o
   const settings = { approval: false, enforce: true, openBuilder: true, autoOpenPane: false }
   assert.deepEqual(sanitizeSnapshot(record2('s', { settings: { ...settings, extra: 'x' } })).settings, settings)
   assert.equal('settings' in sanitizeSnapshot(record2('s', { settings: { ...settings, approval: 'no' } })), false)
+  assert.deepEqual(sanitizeSnapshot(record2('s', { settings: { ...settings, panelPosition: 'bottom' } })).settings, { ...settings, panelPosition: 'bottom' })
+  assert.deepEqual(sanitizeSnapshot(record2('s', { settings: { ...settings, panelPosition: 'right' } })).settings, settings)
   assert.equal('settings' in sanitizeSnapshot(record2('s')), false)
   assert.equal('settings' in sanitizeSnapshot(record('s', { settings })), false)
 })

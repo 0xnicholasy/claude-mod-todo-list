@@ -215,13 +215,15 @@ export const sanitizeSnapshot = value => {
   }
 }
 
-// The four settings a session reports; anything else, or a missing key, drops the whole record.
+// The four boolean settings a session reports; anything else, or a missing key, drops the whole record.
+// panelPosition is a string setting that older sessions do not report: kept when valid, left out otherwise.
 const SNAPSHOT_SETTING_KEYS = ['approval', 'enforce', 'openBuilder', 'autoOpenPane']
 const cleanSettings = value => {
   if (typeof value !== 'object' || value === null) return null
   if (!SNAPSHOT_SETTING_KEYS.every(key => typeof value[key] === 'boolean')) return null
+  const position = value.panelPosition === 'auto' || value.panelPosition === 'bottom' ? { panelPosition: value.panelPosition } : {}
 
-  return Object.fromEntries(SNAPSHOT_SETTING_KEYS.map(key => [key, value[key]]))
+  return { ...Object.fromEntries(SNAPSHOT_SETTING_KEYS.map(key => [key, value[key]])), ...position }
 }
 
 export const isSnapshot = value => sanitizeSnapshot(value) !== null
