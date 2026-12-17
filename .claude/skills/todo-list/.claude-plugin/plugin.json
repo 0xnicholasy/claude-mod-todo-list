@@ -37,6 +37,13 @@
       "description": "Open the plan pane in the terminal at session start",
       "default": false
     },
+    "panelPosition": {
+      "type": "string",
+      "title": "Plan panel position",
+      "description": "auto: the host places the pane (docked on the right in a wide fullscreen terminal, otherwise above the prompt). bottom: always show the plan above the prompt",
+      "options": ["auto", "bottom"],
+      "default": "auto"
+    },
     "approval": {
       "type": "boolean",
       "title": "Wait for plan approval",

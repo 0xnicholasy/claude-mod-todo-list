@@ -6,8 +6,8 @@ import { test } from 'node:test'
 import { DEFAULT_SETTINGS, parseSettings, readSettings, sanitizeSettings, settingsFile, writeSettings } from './settings.mjs'
 
 test('known keys with the right types are kept, the rest is dropped', () => {
-  const raw = { v: 1, approval: false, enforce: 'no', openBuilder: false, autoOpenPane: true, webViewer: false, extra: 1, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } }
-  assert.deepEqual(sanitizeSettings(raw), { approval: false, openBuilder: false, autoOpenPane: true, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } })
+  const raw = { v: 1, approval: false, enforce: 'no', openBuilder: false, autoOpenPane: true, panelPosition: 'bottom', webViewer: false, extra: 1, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } }
+  assert.deepEqual(sanitizeSettings(raw), { approval: false, openBuilder: false, autoOpenPane: true, panelPosition: 'bottom', approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } })
 })
 
 test('minSteps is clamped to an integer 0..50 and invalid rule keys take their defaults', () => {

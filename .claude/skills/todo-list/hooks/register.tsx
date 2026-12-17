@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { CommandPresentation, EngineInterface, Register, RenderSurface } from 'claude-code'
-import type { ActivityPhase, Plan, PlanToolState, SnapshotState, TaskState } from '../types'
+import type { ActivityPhase, ActivityState, Plan, PlanToolState, SnapshotState, TaskState } from '../types'
 import { emptyActivity, reduceActivity } from './activity'
 import type { ActivityEvent } from './activity'
 import { needsRefit } from './fit'
@@ -27,6 +27,7 @@ import {
 import { taskCreateFrom, taskUpdateFailed, taskUpdateFrom, todosFrom } from './post-tool'
 import { fingerprint, needsTree, shouldSendPlan } from './known'
 import { clean } from './sanitize'
+import { BAND_SHOWN_TEXT, bandLineBudget, bandVisible, bottomBorder, CLOSE_GLYPH, CLOSE_LABEL, FRAME_COLUMNS, FRAME_ROWS, parsePosition, sideLines, switchActions, TOP_BORDER_RIGHT, topBorderLeft } from './position'
 import { effectiveSettings, guardsWeakened, parseSettingsFile, settingsFilePath, weakenedText } from './settings-file'
 import type { EffectiveSettings, SettingsOverlay } from './settings-file'
 import { ackPath, browserOpener, inboxPath, nameOf, snapshotDir, snapshotPath, toSnapshot, toTombstone, viewerAnswer } from './snapshot'
@@ -83,6 +84,7 @@ const settings = atom({ plugin: 'todo-list', key: 'settings' } as const, {
   enforce: true,
   approvalRule: DEFAULT_APPROVAL_RULE,
   autoOpenPane: false,
+  panelPosition: 'auto',
 } as EffectiveSettings)
 // The overrides read from <config>/todo-list/settings.json (kept apart from `settings` so syncSettings
 // cannot clobber them) and where that file is; `path` stays null until resolved.
@@ -152,6 +154,10 @@ const viewerAddress = atom({ plugin: 'todo-list', key: 'viewerAddress' } as cons
 // closed. A /clear resets it to 'idle' and no session.start follows, so a cleared session does not re-open.
 const firstPromptOpen = atom({ plugin: 'todo-list', key: 'firstPromptOpen' } as const, 'idle' as 'idle' | 'armed' | 'done')
 
+// Whether this plugin's row of the AbovePrompt band shows the plan (panelPosition "bottom"). Set by /todo,
+// by the session-start open and by a switch of the position; the frame's × clears it.
+const bandShown = atom({ plugin: 'todo-list', key: 'bandShown' } as const, false as boolean)
+
 type Settings = EffectiveSettings
 
 // Records the effective settings (plugin options overlaid by the settings file) where the helpers
@@ -167,8 +173,26 @@ async function syncSettings($: EngineInterface, wanted: Settings): Promise<void>
     cur.webViewer === eff.webViewer &&
     cur.enforce === eff.enforce &&
     cur.autoOpenPane === eff.autoOpenPane &&
+    cur.panelPosition === eff.panelPosition &&
     JSON.stringify(cur.approvalRule) === JSON.stringify(eff.approvalRule)
-  if (!same) await update($, settings, () => eff)
+  if (same) return
+  await update($, settings, () => eff)
+  if (cur.panelPosition !== eff.panelPosition) await switchPosition($, eff.panelPosition)
+}
+
+// The position changed mid-session (the settings file is re-read at each turn): move the plan to the new seat.
+// The settings atom already holds the new position, so openPane draws by it.
+async function switchPosition($: EngineInterface, mode: Settings['panelPosition']): Promise<void> {
+  const [shown, panes] = await Promise.all([read($, bandShown), $.ui.panes()])
+  const act = switchActions({ mode, bandShown: shown, paneOpen: panes.some(pane => pane.id === PANE) })
+  if (act.closePane) await $.ui.close({ id: PANE })
+  if (act.bandShown !== undefined) await update($, bandShown, () => act.bandShown === true)
+  if (act.openPane) {
+    await openPane($)
+    // The host places a pane at any width only when the open answers the person's input. This open does not
+    // when it comes from a plan tool call, so arm the next prompt to open it again if it is still unplaced.
+    if (!(await $.ui.panes()).some(pane => pane.id === PANE && pane.isPlaced)) await update($, firstPromptOpen, () => 'armed')
+  }
 }
 
 // Reads <config>/todo-list/settings.json into the overlay atom. A missing file means no overrides; a
@@ -306,7 +330,7 @@ async function snapshotInput($: EngineInterface, snap: SnapshotState, updatedAt:
     approvalRequired: await approvalIsRequired($),
     // Edits are accepted only from a live, interactive session whose viewer option is on.
     canEdit: !snap.ended && person && cfg.webViewer,
-    settings: { approval: cfg.approval, enforce: cfg.enforce, openBuilder: cfg.openBuilder, autoOpenPane: cfg.autoOpenPane },
+    settings: { approval: cfg.approval, enforce: cfg.enforce, openBuilder: cfg.openBuilder, autoOpenPane: cfg.autoOpenPane, panelPosition: cfg.panelPosition },
     lastAck: ib.lastAck,
   }
 }
@@ -502,6 +526,8 @@ function debugLog($: EngineInterface, text: string): void {
 // session-start open sees an empty plan, so 6 rows). `resize` closes it first so the person's
 // `/todo` re-opens at the height the plan wants now.
 async function openPane($: EngineInterface, resize = false): Promise<void> {
+  // In bottom mode the plan is never shown in a Pane: the band draws it.
+  if ((await read($, settings)).panelPosition === 'bottom') return
   const [p, a] = await Promise.all([read($, plan), read($, activity)])
   // The width is the one asked for below; the footer is not drawn in a subagent view, which this pane never is.
   // A pane opens without the keyboard, so it is sized for the unfocused footer, the wider of the two.
@@ -516,6 +542,8 @@ async function openPane($: EngineInterface, resize = false): Promise<void> {
 // The fit is recorded first: the re-open redraws the pane, and that render must find the same
 // fit and stop. A pane the person closed is not listed and is left closed.
 async function refitPane($: EngineInterface, fit: PaneFit): Promise<void> {
+  // A refit racing a switch to bottom must not reopen the pane next to the band.
+  if ((await read($, settings)).panelPosition === 'bottom') return
   if (!(await $.ui.panes()).some(pane => pane.id === PANE)) return
   await update($, paneFit, () => fit)
   await $.ui.close({ id: PANE })
@@ -545,6 +573,12 @@ async function runTodoCommand(
     return { text: value === 'on' ? 'Plan approval is on.' : 'Plan approval is off for this session.' }
   }
   if (action.kind === 'pane') {
+    if ((await read($, settings)).panelPosition === 'bottom') {
+      if ((await $.ui.panes()).some(pane => pane.id === PANE)) await $.ui.close({ id: PANE })
+      await update($, bandShown, () => true)
+
+      return { text: BAND_SHOWN_TEXT }
+    }
     await openPane($, true)
     const tip = !presentation.isFullscreen && presentation.columns >= DOCK_MIN_COLUMNS ? DOCK_TIP : ''
 
@@ -1205,12 +1239,106 @@ async function afterTool(
   }
 }
 
+// What the plan view draws, shared by the Pane and the AbovePrompt band: the plan and activity, and the footer
+// (approve, web viewer) sized to the width. `bodyRows` 0 means unknown.
+async function planParts(
+  $: EngineInterface,
+  input: { width: number; bodyRows: number; focused: boolean; agentView: boolean; webViewer: boolean },
+) {
+  const [p, a, address, view] = await Promise.all([read($, plan), read($, activity), read($, viewerAddress), approvalView($)])
+  const pending = view.pending && !view.empty
+  const footer = footerModel({ webViewer: input.webViewer, pending, agentView: input.agentView, port: address?.port ?? null, width: input.width, bodyRows: input.bodyRows, focused: input.focused })
+
+  return { p, a, footer, footerRows: footer === null ? 0 : FOOTER_ROWS }
+}
+
+// The tree lines and the footer row, for any surface that draws the plan. `e` is the render event of that surface.
+function planTree(
+  $: EngineInterface,
+  e: Parameters<EngineInterface['ui']['resolve']>[0],
+  input: { p: Plan; a: ActivityState; maxLines: number; width: number; footer: ReturnType<typeof footerModel>; focused: boolean },
+) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const { p, a, maxLines, width, footer, focused } = input
+  const accent = DEFAULT_ACCENT
+  const openPress = (): void => void guard($, 'viewer open', undefined, () => pressOpen($))
+  const copyPress = (press: { surface: RenderSurface }): void =>
+    void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))
+  // The press re-checks that the plan still waits, as the Enter hook does: a footer drawn before
+  // approval was turned off, or before the plan was approved elsewhere, must not approve.
+  const approvePress = (): void =>
+    void guard($, 'pane approve', undefined, async () => {
+      const view = await approvalView($)
+      if (!view.pending || view.empty) return void safeToast($, 'No plan is waiting for approval.')
+      safeToast($, await approveFromTerminal($))
+    })
+
+  return (
+    <Box flexDirection="column">
+      {buildTree(p, a, { maxLines, width, accent }).map((line, i) => (
+        <Text key={`line-${i}`} wrap="truncate-end">
+          {line.segments.length === 1 && line.text === ''
+            ? ' '
+            : line.segments.map((s, k) => (
+                <Text
+                  key={`seg-${k}`}
+                  color={s.color}
+                  bold={s.bold}
+                  dimColor={s.dim}
+                  strikethrough={s.strikethrough}
+                >
+                  {s.text}
+                </Text>
+              ))}
+        </Text>
+      ))}
+      {footer !== null && (
+        // footerModel sized these parts to the width, so the row never wraps.
+        <Box key="viewer-footer">
+          {footer.approve &&
+            (focused ? (
+              <Button key="viewer-approve" hotkey={APPROVE_HOTKEY} plain label={APPROVE_LABEL} onPress={approvePress} />
+            ) : (
+              <Button key="viewer-approve" plain label={APPROVE_LABEL} onPress={approvePress}>
+                <Text color={accent}>{APPROVE_ENTER}</Text>
+                <Text>{`: ${APPROVE_LABEL}`}</Text>
+              </Button>
+            ))}
+          {footer.approve && footer.web && <Text>{GAP}</Text>}
+          {footer.web && <Text dimColor>{WEB_PREFIX}</Text>}
+          {footer.web && footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
+          {footer.web && (focused ? (
+            <Button key="viewer-open" hotkey={OPEN_HOTKEY} plain label={OPEN_LABEL} onPress={openPress} />
+          ) : (
+            <Button key="viewer-open" plain label={OPEN_LABEL} onPress={openPress}>
+              <Text color={accent}>{OPEN_COMMAND}</Text>
+              <Text>{`: ${OPEN_LABEL}`}</Text>
+            </Button>
+          ))}
+          {footer.showCopy && <Text>{GAP}</Text>}
+          {footer.showCopy &&
+            (focused ? (
+              <Button key="viewer-copy" hotkey={COPY_HOTKEY} plain label={COPY_LABEL} onPress={copyPress} />
+            ) : (
+              <Button key="viewer-copy" plain label={COPY_LABEL} onPress={copyPress}>
+                <Text color={accent}>{COPY_COMMAND}</Text>
+                <Text>{`: ${COPY_LABEL}`}</Text>
+              </Button>
+            ))}
+        </Box>
+      )}
+    </Box>
+  )
+}
+
 export const register: Register = (on, options) => {
   // A missing value counts as on (D8).
   // A missing value counts as on: the web viewer writes snapshots unless turned off.
   const webViewer = options.webViewer !== false
   // The pane opens unasked only when this is true; `/todo` always opens it.
   const autoOpenPaneOption = options.autoOpenPane === true
+  // auto: the host seats the pane; bottom: the plan shows in the AbovePrompt band. Any other value counts as auto.
+  const panelPositionOption = parsePosition(options.panelPosition)
   // Both default to on: a missing value counts as on.
   const approvalConfig = options.approval !== false
   const openBuilderConfig = options.openBuilder !== false
@@ -1221,6 +1349,7 @@ export const register: Register = (on, options) => {
     enforce: options.enforce !== false,
     approvalRule: DEFAULT_APPROVAL_RULE,
     autoOpenPane: autoOpenPaneOption,
+    panelPosition: panelPositionOption,
   }
 
   on('session.start', async ($, e, next) => {
@@ -1257,8 +1386,13 @@ export const register: Register = (on, options) => {
       // first prompt (an open the person asked for, placed at any width) opens it again if it is
       // still unplaced.
       if ((await read($, settings)).autoOpenPane && e.isInteractive && e.surface === 'terminal') {
-        await update($, firstPromptOpen, () => 'armed')
-        await openPane($)
+        // The band has no width floor, so bottom mode shows it at once and arms no first-prompt open.
+        if ((await read($, settings)).panelPosition === 'bottom') {
+          await update($, bandShown, () => true)
+        } else {
+          await update($, firstPromptOpen, () => 'armed')
+          await openPane($)
+        }
       }
     })
     await guard($, 'snapshot start', undefined, async () => {
@@ -1388,6 +1522,22 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The Plan pane outlasts /clear on the host, but atoms reset, so the band's shown flag and the
+  // settings (the position) are put back after the swap to match.
+  on('session.load', async ($, e, next) => {
+    const wasShown = await guard($, 'session.load', false, () => read($, bandShown))
+    const result = await next(e)
+    if (wasShown) {
+      await guard($, 'session.load restore', undefined, async () => {
+        await loadSettingsFile($, webViewer)
+        await syncSettings($, current)
+        await update($, bandShown, () => true)
+      })
+    }
+
+    return result
+  })
+
   on('session.end', async ($, e, next) => {
     await endSnapshot($)
     if (e.reason === 'clear') {
@@ -1496,6 +1646,9 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    // A position switch made between prompts is applied here, where an open counts as asked.
+    await guard($, 'settings file', undefined, () => loadSettingsFile($, webViewer))
+    await guard($, 'settings', undefined, () => syncSettings($, current))
     await guard($, 'first prompt open', undefined, async () => {
       if ((await read($, firstPromptOpen)) !== 'armed') return
       await update($, firstPromptOpen, () => 'done')
@@ -1546,8 +1699,6 @@ export const register: Register = (on, options) => {
         return <Text>Plan failed to draw.</Text>
       },
       async () => {
-        const { Box, Text, Button } = $.ui.resolve(e)
-        const [p, a] = await Promise.all([read($, plan), read($, activity)])
         // The engine clips the body to scroll.bodyRows, so the tree must fit that and not the
         // whole terminal, or the bottom (usually the current step) is cut off silently.
         const bodyRows = e.props.scroll?.bodyRows ?? 0
@@ -1556,25 +1707,9 @@ export const register: Register = (on, options) => {
         // Hotkeys press only while the pane holds focus; from the prompt `/todo w` and `/todo c` do.
         // The footer names whichever works where the keyboard is.
         const focused = e.props.isFocused
-        const openPress = (): void => void guard($, 'viewer open', undefined, () => pressOpen($))
-        const copyPress = (press: { surface: RenderSurface }): void =>
-          void guard($, 'viewer copy', undefined, () => pressCopy($, press.surface))
-        const address = await read($, viewerAddress)
-        const view = await approvalView($)
-        const pending = view.pending && !view.empty
-        // The press re-checks that the plan still waits, as the Enter hook does: a footer drawn before
-        // approval was turned off, or before the plan was approved elsewhere, must not approve.
-        const approvePress = (): void =>
-          void guard($, 'pane approve', undefined, async () => {
-            const view = await approvalView($)
-            if (!view.pending || view.empty) return void safeToast($, 'No plan is waiting for approval.')
-            safeToast($, await approveFromTerminal($))
-          })
-        const footer = footerModel({ webViewer, pending, agentView: e.props.view?.agentId !== undefined, port: address?.port ?? null, width, bodyRows, focused })
+        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows, focused, agentView: e.props.view?.agentId !== undefined, webViewer })
         // The footer's row comes out of the tree's budget, never out of the current step.
-        const footerRows = footer === null ? 0 : FOOTER_ROWS
         const maxLines = Math.max(1, (bodyRows > 0 ? bodyRows : Math.max(6, (e.viewport?.rows ?? PANE_ROWS) - 4)) - footerRows)
-        const accent = DEFAULT_ACCENT
         // The host keeps the size a pane opened at, and a change of height alone does not redraw
         // it. A render that sees another terminal size, placement or plan height re-opens it.
         // Fired and not awaited: the re-open closes the instance being drawn. Main view only.
@@ -1591,65 +1726,65 @@ export const register: Register = (on, options) => {
           }
         }
 
-        return (
-          <Box flexDirection="column">
-            {buildTree(p, a, { maxLines, width, accent }).map((line, i) => (
-              <Text key={`line-${i}`} wrap="truncate-end">
-                {line.segments.length === 1 && line.text === ''
-                  ? ' '
-                  : line.segments.map((s, k) => (
-                      <Text
-                        key={`seg-${k}`}
-                        color={s.color}
-                        bold={s.bold}
-                        dimColor={s.dim}
-                        strikethrough={s.strikethrough}
-                      >
-                        {s.text}
-                      </Text>
-                    ))}
-              </Text>
-            ))}
-            {footer !== null && (
-              // footerModel sized these parts to the width, so the row never wraps.
-              <Box key="viewer-footer">
-                {footer.approve &&
-                  (focused ? (
-                    <Button key="viewer-approve" hotkey={APPROVE_HOTKEY} plain label={APPROVE_LABEL} onPress={approvePress} />
-                  ) : (
-                    <Button key="viewer-approve" plain label={APPROVE_LABEL} onPress={approvePress}>
-                      <Text color={accent}>{APPROVE_ENTER}</Text>
-                      <Text>{`: ${APPROVE_LABEL}`}</Text>
-                    </Button>
-                  ))}
-                {footer.approve && footer.web && <Text>{GAP}</Text>}
-                {footer.web && <Text dimColor>{WEB_PREFIX}</Text>}
-                {footer.web && footer.address !== undefined && <Text>{footer.address + GAP}</Text>}
-                {footer.web && (focused ? (
-                  <Button key="viewer-open" hotkey={OPEN_HOTKEY} plain label={OPEN_LABEL} onPress={openPress} />
-                ) : (
-                  <Button key="viewer-open" plain label={OPEN_LABEL} onPress={openPress}>
-                    <Text color={accent}>{OPEN_COMMAND}</Text>
-                    <Text>{`: ${OPEN_LABEL}`}</Text>
-                  </Button>
-                ))}
-                {footer.showCopy && <Text>{GAP}</Text>}
-                {footer.showCopy &&
-                  (focused ? (
-                    <Button key="viewer-copy" hotkey={COPY_HOTKEY} plain label={COPY_LABEL} onPress={copyPress} />
-                  ) : (
-                    <Button key="viewer-copy" plain label={COPY_LABEL} onPress={copyPress}>
-                      <Text color={accent}>{COPY_COMMAND}</Text>
-                      <Text>{`: ${COPY_LABEL}`}</Text>
-                    </Button>
-                  ))}
-              </Box>
-            )}
-          </Box>
-        )
+        return planTree($, e, { p, a, maxLines, width, footer, focused })
       },
     ),
   )
+
+  // bottom mode: the plan is this plugin's row of the AbovePrompt band, above the prompt at every width and in
+  // both layouts. Any other state (auto mode, hidden, a survey) leaves the band to the rows beneath.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const mode = await guard($, 'band mode', 'auto' as const, async () => ((await read($, settings)).panelPosition))
+    const shown = mode === 'bottom' && (await guard($, 'band shown', false, () => read($, bandShown)))
+    if (!bandVisible({ mode, shown, hasSurvey: e.props.hasSurvey })) return next(e)
+
+    return guard(
+      $,
+      'ui.render band',
+      () => next(e),
+      async () => {
+        const { Box, Text, Button } = $.ui.resolve(e)
+        // The frame imitates the inline pane: a dim round border and one cell of padding each side. It is drawn
+        // by hand, all in the flow, because an absolute Box takes no pointer and the band clips it, so a × placed
+        // on the border could not be clicked. The tree takes what is left inside it.
+        const frameWidth = e.props.bodyColumns > 0 ? e.props.bodyColumns : DEFAULT_WIDTH
+        const width = Math.max(1, frameWidth - FRAME_COLUMNS)
+        const { p, a, footer, footerRows } = await planParts($, { width, bodyRows: e.props.scroll?.bodyRows ?? 0, focused: false, agentView: e.props.view?.agentId !== undefined, webViewer })
+        const maxLines = bandLineBudget({ bodyRows: e.props.scroll?.bodyRows, maxRows: e.props.maxRows, footerRows, frameRows: FRAME_ROWS })
+        // The side columns need one cell per body row: the tree lines planTree draws, and the footer row.
+        const bodyLines = buildTree(p, a, { maxLines, width, accent: DEFAULT_ACCENT }).length + footerRows
+        const closePress = (): void => void guard($, 'band close', undefined, () => update($, bandShown, () => false))
+
+        return (
+          <Box flexDirection="column">
+            <Box key="band-top">
+              <Text dimColor>{topBorderLeft(frameWidth)}</Text>
+              <Button key="band-close-button" plain label={CLOSE_LABEL} onPress={closePress}>
+                <Text dimColor>{CLOSE_GLYPH}</Text>
+              </Button>
+              <Text dimColor>{TOP_BORDER_RIGHT}</Text>
+            </Box>
+            <Box key="band-body">
+              <Box key="band-left" flexDirection="column">
+                {sideLines(bodyLines, 'left').map((text, i) => (
+                  <Text key={`left-${i}`} dimColor>{text}</Text>
+                ))}
+              </Box>
+              <Box key="band-tree" width={width} flexDirection="column">
+                {planTree($, e, { p, a, maxLines, width, footer, focused: false })}
+              </Box>
+              <Box key="band-right" flexDirection="column">
+                {sideLines(bodyLines, 'right').map((text, i) => (
+                  <Text key={`right-${i}`} dimColor>{text}</Text>
+                ))}
+              </Box>
+            </Box>
+            <Text dimColor>{bottomBorder(frameWidth)}</Text>
+          </Box>
+        )
+      },
+    )
+  })
 
   // Enter on an empty prompt approves a waiting plan, as `/todo approve` does. Every other Enter goes
   // on untouched. A matched key holds the prompt until the hook settles (50 ms at most, after which the

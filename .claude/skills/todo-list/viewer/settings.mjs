@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS = {
   enforce: true,
   openBuilder: true,
   autoOpenPane: false,
+  panelPosition: 'auto',
 }
 
 const isBool = value => typeof value === 'boolean'
@@ -33,6 +34,7 @@ export const sanitizeSettings = raw => {
   for (const key of ['approval', 'enforce', 'openBuilder', 'autoOpenPane']) {
     if (isBool(raw[key])) out[key] = raw[key]
   }
+  if (raw.panelPosition === 'auto' || raw.panelPosition === 'bottom') out.panelPosition = raw.panelPosition
   if (isPlain(raw.approvalRule)) {
     const rule = raw.approvalRule
     const base = DEFAULT_SETTINGS.approvalRule

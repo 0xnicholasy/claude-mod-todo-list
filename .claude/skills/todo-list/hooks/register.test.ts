@@ -1800,3 +1800,140 @@ test('settings file overrides: enforce off lets Edit through, a broken file or a
   await $.turn.start({ text: 'last', turnId: 't4' })
   expect(String((await $.tool.call(EDIT)).deny)).toContain('plan')
 })
+
+// panelPosition "bottom": the plan is this plugin's row of the AbovePrompt band and never a Pane.
+const drawBand = async ($: Engine, hasSurvey = false): Promise<string> =>
+  JSON.stringify(
+    await $.ui.render({
+      surface: 'terminal',
+      component: 'AbovePrompt',
+      requestId: 'band',
+      viewport: { columns: 80, rows: 30 },
+      props: { hasSurvey, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 70, scroll: { offset: 0, bodyRows: 12 }, view: {} },
+    }),
+  )
+
+test('bottom mode: /todo shows the plan in the band, opens no pane and gives no dock tip', { options: { panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  const opened = await startInteractive($, on)
+  await $.tool.call(SET)
+  expect(await drawBand($)).not.toContain('Outline')
+  const out = await $.command.run(todo(''))
+  expect(out.text).toBe('Plan shown above the prompt.')
+  expect(opened).toEqual([])
+  const band = await drawBand($)
+  expect(band).toContain('Outline')
+  expect(band).toContain('╭')
+  expect(band).toContain('╰')
+  expect(band).toContain('│ ')
+  expect(band).not.toContain('"position":"absolute"')
+  expect(band).toContain('×')
+  expect(band).not.toContain('Hide')
+  expect(await drawBand($, true)).not.toContain('Outline')
+})
+
+test('bottom mode: the band is framed like the pane and its × hides it until the next /todo', { options: { panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  await startInteractive($, on)
+  await $.tool.call(SET)
+  await $.command.run(todo(''))
+  const ui = await $.ui.mount({
+    plugin: 'todo-list',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    requestId: 'band-mount',
+    viewport: { columns: 80, rows: 30 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 70, scroll: { offset: 0, bodyRows: 12 }, view: {} },
+  })
+  expect(await ui.find({ key: 'band-close-button' })).toBeDefined()
+  await ui.press({ key: 'band-close-button' })
+  expect(await drawBand($)).not.toContain('Outline')
+  await $.command.run(todo(''))
+  expect(await drawBand($)).toContain('Outline')
+})
+
+test('bottom mode: autoOpenPane shows the band at session.start and opens no pane, now or at the first prompt', { options: { panelPosition: 'bottom', autoOpenPane: true } }, async ($, on) => {
+  setup(on)
+  on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  const opened = await startInteractive($, on)
+  expect(opened).toEqual([])
+  await $.tool.call(SET)
+  expect(await drawBand($)).toContain('Outline')
+  await $.prompt.submit({ text: 'one', wait: false, origin: USER })
+  expect(opened).toEqual([])
+})
+
+test('auto mode: the band stays empty and /todo opens the pane', async ($, on) => {
+  setup(on)
+  const opened = await startInteractive($, on)
+  await $.tool.call(SET)
+  expect((await $.command.run(todo(''))).text).toBe('Plan pane opened.')
+  expect(opened).toEqual(['todo'])
+  expect(await drawBand($)).not.toContain('Outline')
+})
+
+test('a settings file that switches to bottom closes the open pane and shows the band', { options: { approval: false } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  const calls = recordPane(on, true)
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"panelPosition":"bottom"}'
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  expect(calls).toContain('close todo')
+  expect(await drawBand($)).toContain('Outline')
+})
+
+test('a switch to auto made between prompts is applied at prompt.submit, where the open is asked', { options: { approval: false, panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  let placed = false
+  on('ui.panes', async () => ({ value: placed ? [{ id: 'todo', title: 'Plan', isShown: true, isFocused: false, isPlaced: true }] : [] }))
+  const opened: string[] = []
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+    placed = true
+
+    return { value: { isPlaced: true as const } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  await $.command.run(todo(''))
+  expect(await drawBand($)).toContain('Outline')
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"panelPosition":"auto"}'
+  await $.prompt.submit({ text: 'go', wait: false, origin: USER })
+  expect(opened).toEqual(['todo'])
+  expect(await drawBand($)).not.toContain('Outline')
+})
+
+test('a switch to auto whose open stays unplaced arms the next prompt to open it again', { options: { approval: false, panelPosition: 'bottom' } }, async ($, on) => {
+  setup(on)
+  env = { CLAUDE_CONFIG_DIR: '/cfg' }
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('command.register', async () => ({ value: { command: 'todo' } }))
+  on('prompt.submit', async (_$, e) => ({ text: e.text, context: e.context }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  let listed = false
+  on('ui.panes', async () => ({ value: listed ? [{ id: 'todo', title: 'Plan', isShown: true, isFocused: false, isPlaced: false }] : [] }))
+  const opened: string[] = []
+  on('ui.open', async (_$, e) => {
+    opened.push(e.id)
+    listed = true
+
+    return { value: { isPlaced: false as const, reason: 'narrow' } }
+  })
+  await $.session.start({ cwd: '/work/app', isInteractive: true, surface: 'terminal' })
+  await $.tool.call(SET)
+  await $.command.run(todo(''))
+  disk['/cfg/todo-list/settings.json'] = '{"v":2,"panelPosition":"auto"}'
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  expect(opened).toEqual(['todo'])
+  await $.prompt.submit({ text: 'go', wait: false, origin: USER })
+  expect(opened).toEqual(['todo', 'todo'])
+})

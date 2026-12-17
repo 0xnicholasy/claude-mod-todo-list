@@ -3,11 +3,20 @@ import { DEFAULT_APPROVAL_RULE } from './approval'
 import { effectiveSettings, guardsWeakened, migrateV1Rule, parseSettingsFile, settingsFilePath, weakenedText } from './settings-file'
 import type { EffectiveSettings } from './settings-file'
 
-const OPTIONS: EffectiveSettings = { approval: true, openBuilder: true, webViewer: true, enforce: true, approvalRule: DEFAULT_APPROVAL_RULE, autoOpenPane: false }
+const OPTIONS: EffectiveSettings = { approval: true, openBuilder: true, webViewer: true, enforce: true, approvalRule: DEFAULT_APPROVAL_RULE, autoOpenPane: false, panelPosition: 'auto' }
 
 test('a valid file parses to its values and unknown keys are ignored', () => {
   const text = JSON.stringify({ v: 2, approval: false, enforce: false, openBuilder: false, autoOpenPane: true, webViewer: false, extra: 1, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } })
   expect(parseSettingsFile(text)).toEqual({ approval: false, enforce: false, openBuilder: false, autoOpenPane: true, approvalRule: { minSteps: 3, nested: false, parallel: true, userSteps: false } })
+})
+
+test('panelPosition is read only as auto or bottom, and overlays the option', () => {
+  expect(parseSettingsFile('{"v":2,"panelPosition":"bottom"}')).toEqual({ panelPosition: 'bottom' })
+  expect(parseSettingsFile('{"v":2,"panelPosition":"auto"}')).toEqual({ panelPosition: 'auto' })
+  expect(parseSettingsFile('{"v":2,"panelPosition":"right"}')).toEqual({})
+  expect(parseSettingsFile('{"v":2,"panelPosition":true}')).toEqual({})
+  expect(effectiveSettings(OPTIONS, { panelPosition: 'bottom' }).panelPosition).toBe('bottom')
+  expect(effectiveSettings({ ...OPTIONS, panelPosition: 'bottom' }, {}).panelPosition).toBe('bottom')
 })
 
 test('wrong types are dropped, minSteps is clamped to an integer 0..50 and a broken file gives no overrides', () => {

@@ -116,6 +116,8 @@ declare module 'claude-code' {
       enforceSession: boolean
       approvalSession: boolean
       interactive: boolean
+      // Whether this plugin's row of the AbovePrompt band shows the plan (panelPosition "bottom").
+      bandShown: boolean
       settings: {
         approval: boolean
         openBuilder: boolean
@@ -123,6 +125,7 @@ declare module 'claude-code' {
         enforce: boolean
         approvalRule: { minSteps: number; nested: boolean; parallel: boolean; userSteps: boolean }
         autoOpenPane: boolean
+        panelPosition: 'auto' | 'bottom'
       }
       // Overrides read from <config>/todo-list/settings.json, and the file's path (null until resolved).
       settingsFile: {
@@ -133,6 +136,7 @@ declare module 'claude-code' {
           enforce?: boolean
           openBuilder?: boolean
           autoOpenPane?: boolean
+          panelPosition?: 'auto' | 'bottom'
         }
       }
       // The port of the last viewer launch this session (never a login code); null before any.
